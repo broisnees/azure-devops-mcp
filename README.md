@@ -1,26 +1,54 @@
-# azure-board-mcp
+# Azure DevOps MCP Server with Microsoft Teams
 
-MCP server for [Azure DevOps](https://azure.microsoft.com/en-us/products/devops). Work with tasks, sprints, bugs, pull requests, repositories, and pipelines directly from Claude, Cursor, or any MCP-compatible AI.
+[![npm version](https://img.shields.io/npm/v/azure-board-mcp)](https://www.npmjs.com/package/azure-board-mcp) [![npm downloads](https://img.shields.io/npm/dm/azure-board-mcp)](https://www.npmjs.com/package/azure-board-mcp) [![MIT license](https://img.shields.io/npm/l/azure-board-mcp)](https://www.npmjs.com/package/azure-board-mcp)
+
+**azure-board-mcp** is an MCP (Model Context Protocol) server that connects AI agents to Azure DevOps and Microsoft Teams. Claude Code, Claude Desktop, Cursor, VS Code with GitHub Copilot, and any other MCP client can manage Azure Boards work items and sprints, review Azure Repos pull requests, debug Azure Pipelines builds, and read or send Teams messages.
+
+- **One sign-in, no PAT:** a Microsoft browser sign-in covers Azure DevOps and Teams. A PAT works too.
+- **One command to install:** `npx azure-board-mcp install` sets up the editors it finds.
+- **52 tools:** 35 for Azure DevOps and 17 for Teams.
+- **Runs locally:** it talks from your machine straight to Microsoft's APIs. No server of mine sits in between.
 
 ---
 
 ## Quick start
 
+Needs Node.js 18 or newer.
+
 ```bash
-# 1. Configure your editors (Claude Code, Cursor, VS Code, Claude Desktop)
 npx azure-board-mcp install
-
-# 2. Sign in once
-npx azure-board-mcp authenticate
-
-# 3. Restart your editor — done
 ```
 
-On first use the AI will ask which Azure DevOps project to work on and remember it.
+Restart the editor and ask it to sign in to Azure DevOps. The `sign_in` tool opens the browser. To do it from a terminal instead, run `npx azure-board-mcp authenticate`.
+
+On first use the AI asks which Azure DevOps project to work on and remembers it.
 
 ---
 
-## Install & authenticate
+## What to ask your AI agent
+
+**Azure Boards**
+- "What are my open work items this sprint?"
+- "Create a bug for the login crash, assign it to me, and link it to #1234."
+- "Summarize ticket #1234 with its comments and history."
+
+**Azure Repos and pull requests**
+- "Review pull request 567 and comment on anything risky."
+- "Which pull requests are waiting for my review?"
+- "Open a PR from my branch to main and link the work item."
+
+**Azure Pipelines**
+- "Why did the last build fail?"
+- "Run the deploy pipeline on main."
+
+**Microsoft Teams**
+- "Read this thread and draft a reply: *(Teams link)*"
+- "Tell priya@example.com that the build is fixed."
+- "Who mentioned me today?"
+
+---
+
+## Sign in to Azure DevOps and Teams
 
 ### Browser sign-in (default)
 
@@ -28,11 +56,17 @@ On first use the AI will ask which Azure DevOps project to work on and remember 
 npx azure-board-mcp authenticate
 ```
 
-Opens your browser for Microsoft sign-in. Picks your org from a list. No Azure AD app setup required — uses a shared app registration built into the package.
+Opens the browser for Microsoft sign-in, then lists the organizations to pick from. There is no Azure app to set up: a shared registration is built into the package.
 
-### PAT — Personal Access Token
+The same sign-in covers Azure DevOps and Teams, and renews itself. If the account approved the app before it had Teams permissions, the browser opens a second time to approve them. Azure DevOps is saved first, so it works even if Teams is blocked by an admin.
 
-For headless / CI environments or orgs that block third-party OAuth:
+- `--device-code` prints a short code to enter on any other device. Use it on servers, in containers, and over SSH.
+- `--no-teams` signs in to Azure DevOps only.
+- `--read-only` hides the Teams tools that send, edit, or delete. It does not restrict Azure DevOps tools.
+
+### PAT: Personal Access Token
+
+For headless / CI environments or orgs that block third-party OAuth. A PAT only covers Azure DevOps, so the Teams tools stay hidden:
 
 ```bash
 npx azure-board-mcp authenticate --pat
@@ -42,9 +76,9 @@ Create a PAT at `https://dev.azure.com/{org}/_usersSettings/tokens` with scopes:
 
 ---
 
-## Editor setup
+## Set up Claude Code, Cursor, VS Code, and Claude Desktop
 
-### Option A — automatic (recommended)
+### Option A: automatic (recommended)
 
 ```bash
 npx azure-board-mcp install
@@ -52,9 +86,9 @@ npx azure-board-mcp install
 
 Detects and configures Claude Code, Cursor, VS Code, and Claude Desktop automatically.
 
-### Option B — manual
+### Option B: manual
 
-**Claude Code** (`~/.claude/settings.json`):
+**Claude Code** (`~/.claude.json`, or run `claude mcp add azure -s user -- npx -y azure-board-mcp@latest`):
 ```json
 {
   "mcpServers": {
@@ -78,16 +112,14 @@ Detects and configures Claude Code, Cursor, VS Code, and Claude Desktop automati
 }
 ```
 
-**VS Code** (User `settings.json`):
+**VS Code** (User `mcp.json`, open it with "MCP: Open User Configuration"):
 ```json
 {
-  "mcp": {
-    "servers": {
-      "azure": {
-        "type": "stdio",
-        "command": "npx",
-        "args": ["-y", "azure-board-mcp@latest"]
-      }
+  "servers": {
+    "azure": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "azure-board-mcp@latest"]
     }
   }
 }
@@ -127,7 +159,7 @@ npx azure-board-mcp <command>
 COMMANDS
   install               Auto-configure MCP in detected editors
   skills                Install the Claude Code skill
-  authenticate          Browser OAuth sign-in
+  authenticate          Browser OAuth sign-in (Azure DevOps + Teams)
   authenticate --pat    Personal Access Token sign-in
   check                 Validate stored credentials
   logout                Clear stored credentials
@@ -135,7 +167,9 @@ COMMANDS
 
 AUTHENTICATE FLAGS
   --pat                 Use PAT instead of browser OAuth
-  --read-only           Request read-only OAuth scopes
+  --device-code         Sign in from another device (servers, containers, SSH)
+  --read-only           Hide the Teams tools that send, edit or delete
+  --no-teams            Sign in to Azure DevOps only
   --client-id <id>      Use your own Azure AD app
   --tenant-id <id>      Specify tenant (single-tenant apps only)
 ```
