@@ -176,79 +176,87 @@ AUTHENTICATE FLAGS
 
 ---
 
-## Tools (30)
+## Tools: 35 for Azure DevOps, 17 for Microsoft Teams
 
-> Work-item, commit, and PR lists are **paginated** — they return a compact page
-> (default 15, max 50) with a `Showing X–Y of N` header. Pass `skip` to page
-> through results instead of requesting a large `top`. List views fetch only the
-> fields they render, so they're fast and light on context.
+- Names work everywhere: repos, pipelines, teams, and projects, or a unique part of the name. `me` works for people.
+- Lists are pages. When there is more, the result says which `skip` to pass next.
+- An unknown or missing argument is an error that lists what the tool takes. Nothing is ignored silently.
+- Tool names from 1.x that were merged into others, such as `get_build_logs` and `list_comments`, still work when called.
 
-### Auth & project
+### Sign-in and project
 | Tool | When to use |
 |---|---|
-| `auth_status` | Diagnose auth issues, check which project is active |
-| `switch_project` | Change the active project, or list available ones |
+| `sign_in` | Sign in or renew it, turn on Teams. `deviceCode` for machines without a browser |
+| `auth_status` | Which account and project are active, and whether Teams is on |
+| `switch_project` | Change the active project, or list the available ones |
 
-### Work items
+### Azure Boards: work items
 | Tool | When to use |
 |---|---|
-| `list_work_items` | My tasks, sprint board, filter by state/type/keyword (paginated) |
-| `get_work_item` | Full detail on a specific ticket: every field (custom ones like Definition of Done too), all comments, PRs. Nothing truncated |
-| `create_work_item` | Create a task, bug, user story, epic, feature |
-| `update_work_item` | Close, reassign, move sprint, update estimates |
-| `add_comment` | Post a note or status update on a ticket |
-| `list_comments` / `update_comment` / `delete_comment` | Read, edit, or delete ticket comments by ID |
-| `list_child_work_items` | Subtasks of a ticket, optionally the whole subtree |
-| `delete_work_item` | Move to Recycle Bin, or destroy permanently |
-| `link_work_items` | Set parent/child, related, or dependency links |
-| `query_wiql` | Advanced queries with custom WIQL (paginated) |
-| `get_work_item_history` | Audit trail — which fields changed, when, by whom |
-| `get_backlog` | Ordered, priority-ranked product backlog |
+| `list_work_items` | My tasks, sprint items, children of a ticket. State, type, person, and keyword filters combine |
+| `get_work_item` | One ticket with every field, comments, links, and PRs. `history` adds who changed what |
+| `create_work_item` / `update_work_item` | Create, close, reassign, re-parent, move sprint, set any field. Markdown works |
+| `add_comment` / `delete_comment` | Add, edit (`commentId`), or delete a comment |
+| `link_work_items` | Parent, child, related, or dependency links |
+| `delete_work_item` | Move to the Recycle Bin, or destroy |
+| `query_wiql` | Custom WIQL |
 
-### Boards, sprints & teams
+### Azure Boards: sprints, backlogs, and teams
 | Tool | When to use |
 |---|---|
-| `get_sprint` | Current sprint dates and team capacity |
-| `list_sprints` | All sprints with start/end dates |
-| `get_board` | Kanban columns, state mappings, WIP limits |
-| `list_team_members` | Who's on a team (names, emails, admin flag) |
-| `list_paths` | Valid area / iteration path values for create/update |
+| `get_sprint` | Current sprint dates and capacity, or `all` sprints |
+| `get_backlog` / `get_board` | Backlog in rank order. Board columns, states, and WIP limits |
+| `list_team_members` | Who is on a team |
+| `list_paths` | Area and sprint paths, ready to pass to create or update |
 
-### Repositories
+### Azure Repos and pull requests
 | Tool | When to use |
 |---|---|
-| `list_repos` | Discover repo names and URLs |
-| `list_files` | Browse directory structure |
-| `get_file` | Read file contents (up to 500 lines) |
-| `list_commits` | Recent commits on a branch (paginated) |
-| `list_pull_requests` | Open PRs, reviewer votes, merge status (paginated) |
-| `list_branches` | Branches with ahead/behind counts |
-| `create_pr` | Open a PR with reviewers (by email), linked work items, optional auto-complete |
-| `get_pull_request` | Full PR: description, reviewers and votes, linked work items, changed files |
-| `list_pr_comments` | Comment threads with file/line context and replies |
-| `add_pr_comment` | General comment, inline file comment, or reply to a thread |
-| `update_pr_thread` | Resolve or reopen a thread |
-| `vote_pr` | Approve, approve with suggestions, wait for author, reject, reset |
-| `manage_pr_reviewers` | Add (optionally required) or remove reviewers |
-| `update_pr` | Edit title/description/draft, complete (merge), auto-complete, abandon, reactivate |
+| `list_repos` / `list_branches` / `list_commits` | Browse repos |
+| `get_file` | Read a file, or part of it with `startLine` and `lines`. A folder path lists it |
+| `list_pull_requests` | Filter by repo, status, author, or reviewer |
+| `get_pull_request` | Description, votes, linked work items, changed files, open threads |
+| `get_pr_diff` | The code changes as a unified diff, all of them or one `path` |
+| `create_pr` / `update_pr` | Open, edit, set reviewers, complete, auto-complete, abandon, reactivate |
+| `add_pr_comment` / `vote_pr` | Comment on the PR or a line, reply, resolve a thread, vote |
 
-### Pipelines, builds & releases
+### Azure Pipelines and releases
 | Tool | When to use |
 |---|---|
-| `list_pipelines` | Discover pipeline definitions |
-| `list_builds` | Recent builds — status, result, branch, link |
-| `run_pipeline` | Trigger a pipeline run |
-| `get_build_timeline` | Which stage/job/task failed, with error/warning counts |
-| `get_build_logs` | Full logs and error messages of failed steps, or any step by name or log ID |
-| `cancel_build` | Cancel an in-progress build |
-| `list_releases` | Recent releases with per-environment deploy status |
-| `create_release` | Create and trigger a release from a definition |
+| `list_pipelines` / `list_builds` | Find a pipeline, see recent runs |
+| `get_build` | What failed and why. Without an ID it takes the latest failure. `step` picks a log, `tail: 0` gives all of it (default: last 200 lines) |
+| `run_pipeline` / `cancel_build` | Start or stop a run |
+| `list_releases` / `create_release` | Classic releases |
+
+### Microsoft Teams
+
+New in 2.0. If something is off in your tenant, please [open an issue](https://github.com/broisnees/azure-mcp/issues).
+
+- **Links work everywhere.** Use "Copy link" in Teams on a channel, post, reply, or chat and pass it as `link`. Both `teams.microsoft.com` and `teams.cloud.microsoft` are fine. Sending to a post or reply link answers in that thread.
+- **To a person:** `to` takes an email or an exact full name and uses our 1:1 chat. If a name is partial or two people share it, nothing is sent and the error lists the candidates with their emails.
+- Every send reports who or what it reached.
+
+| Tool | When to use |
+|---|---|
+| `teams_list_chats` | Find a chat by person or topic, most recent first |
+| `teams_list_teams` / `teams_list_channels` | Find a team and its channels |
+| `teams_list_members` | Who is in a team or chat |
+| `teams_get_messages` | Read a chat or channel. A link to a post reads its whole thread |
+| `teams_search_messages` | Search every chat and channel, KQL supported |
+| `teams_my_mentions` | Recent messages that @mention me |
+| `teams_search_users` / `teams_get_user` | Look people up |
+| `teams_download_images` | View or save images pasted into a message |
+| `teams_send_message` | Send to a person (`to`), chat, or channel, or reply in a thread. Markdown, @mentions, inline images |
+| `teams_send_file` | Upload a local file and post it, to the same targets |
+| `teams_update_message` / `teams_delete_message` | Edit or delete a message I sent |
+| `teams_react` | Add or remove a reaction |
+| `teams_create_chat` / `teams_add_chat_members` | Open a 1:1 or group chat, add people |
 
 ---
 
 ## Environment variables
 
-Override stored credentials — useful for CI/Docker:
+Override stored credentials, useful for CI/Docker:
 
 ```bash
 AZURE_ORG=my-org
@@ -256,6 +264,8 @@ AZURE_PROJECT=my-project
 AZURE_PAT=my-pat        # PAT auth
 AUTH_TOKEN=my-token     # OAuth bearer token
 ```
+
+These replace the stored credentials for Azure DevOps only. Teams keeps using the stored browser sign-in, so both can be active at once. To run everything on the one sign-in, remove them from the MCP config.
 
 ---
 
@@ -279,7 +289,8 @@ In **Authentication**:
 In **API permissions**:
 1. Add a permission → **APIs my organization uses** → search `Azure DevOps`
 2. Select **`user_impersonation`** (delegated) → Add
-3. Click **Grant admin consent** (optional — skips the per-user consent prompt)
+3. For Teams, add these delegated **Microsoft Graph** permissions: `User.Read`, `User.ReadBasic.All`, `Team.ReadBasic.All`, `Channel.ReadBasic.All`, `TeamMember.Read.All`, `ChannelMessage.Read.All`, `ChannelMessage.Send`, `ChannelMessage.ReadWrite`, `Chat.ReadWrite`, `Files.ReadWrite.All`
+4. Click **Grant admin consent**. `TeamMember.Read.All`, `ChannelMessage.Read.All`, and `ChannelMessage.ReadWrite` need it. For the rest it only skips the per-user prompt.
 
 **3. Use it**
 
@@ -290,7 +301,7 @@ npx azure-board-mcp authenticate --client-id <your-app-id>
 npx azure-board-mcp authenticate --client-id <your-app-id> --tenant-id <your-tenant-id>
 ```
 
-**For org admins** — pre-approve for everyone in your org:
+**For org admins**: pre-approve for everyone in your org:
 
 ```
 https://login.microsoftonline.com/{tenant-id}/adminconsent
@@ -300,6 +311,36 @@ https://login.microsoftonline.com/{tenant-id}/adminconsent
 
 ---
 
+## FAQ
+
+### What is an Azure DevOps MCP server?
+A small program that gives an AI agent tools for Azure DevOps through the [Model Context Protocol](https://modelcontextprotocol.io). The agent can then read a work item, a pull request, or a build log itself instead of having it pasted in.
+
+### How do I connect Claude Code to Azure DevOps?
+Run `npx azure-board-mcp install`, restart Claude Code, and ask it to sign in. Cursor, VS Code, and Claude Desktop work the same way.
+
+### Do I need a personal access token?
+No. The default is a Microsoft browser sign-in. Use a PAT for CI, or when your organization blocks third-party apps.
+
+### Can I use it for Azure DevOps without Teams?
+Yes. Sign in with `--no-teams`, or with a PAT, and the Teams tools stay hidden.
+
+### Does it work over SSH, in WSL, or in a container?
+Yes. `npx azure-board-mcp authenticate --device-code` prints a code to enter on any other device.
+
+### Where are my credentials stored?
+In `~/.azure-mcp-auth.json` on your machine, readable only by your user on Linux and macOS. `npx azure-board-mcp logout` deletes the file.
+
+### Does it support Azure DevOps Server (on-premises)?
+No. It works with Azure DevOps Services at `dev.azure.com`.
+
+### `AADSTS900144` or `spawn xdg-open ENOENT` when signing in?
+Both were bugs in 1.7.0 and are fixed in 2.0. Update with `npx azure-board-mcp@latest authenticate`.
+
+---
+
 ## License
 
-MIT
+MIT. Teams support is adapted from [floriscornel/teams-mcp](https://github.com/floriscornel/teams-mcp) (MIT). Its license is in `THIRD_PARTY_NOTICES.md`, included in this package.
+
+This is an independent project, not affiliated with or endorsed by Microsoft. Azure DevOps and Microsoft Teams are trademarks of Microsoft.
