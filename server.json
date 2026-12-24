@@ -7,13 +7,13 @@
     "url": "https://github.com/broisnees/azure-devops-mcp",
     "source": "github"
   },
-  "version": "2.0.1",
+  "version": "2.0.2",
   "websiteUrl": "https://github.com/broisnees/azure-devops-mcp",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "azure-board-mcp",
-      "version": "2.0.1",
+      "version": "2.0.2",
       "transport": {
         "type": "stdio"
       },

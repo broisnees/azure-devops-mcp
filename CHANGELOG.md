@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 2.0.2
 
-- Registry name and links moved to the `broisnees` GitHub account.
+- The repo is now `broisnees/azure-devops-mcp`. Old links redirect.
 - README: troubleshooting table, how this compares to Microsoft's server, answers on pull request reviews and failed builds.
 
 ## 2.0.1
