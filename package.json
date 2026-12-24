@@ -29,10 +29,15 @@
     "README.md"
   ],
   "dependencies": {
-    "@modelcontextprotocol/sdk": "latest"
+    "@modelcontextprotocol/sdk": "latest",
+    "diff": "^10.0.1",
+    "marked": "^18.4.4",
+    "turndown": "^7.2.5",
+    "turndown-plugin-gfm": "^1.0.2"
   },
   "devDependencies": {
     "@types/bun": "latest",
+    "@types/turndown": "^5.0.6",
     "typescript": "^5"
   },
   "scripts": {
@@ -42,12 +47,10 @@
     "lint": "bunx tsc --noEmit",
     "prepublishOnly": "bun run build",
     "publish:npm": "npm publish --access public",
-
     "auth": "node dist/index.js authenticate",
     "auth:pat": "node dist/index.js authenticate --pat",
     "auth:check": "node dist/index.js check",
     "auth:logout": "node dist/index.js logout",
-
     "link": "bun run build && npm link",
     "unlink": "npm unlink -g azure-board-mcp"
   }
