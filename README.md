@@ -13,7 +13,7 @@
 
 ---
 
-**Contents:** [Quick start](#quick-start) · [Example prompts](#what-to-ask-your-ai-agent) · [Sign in](#sign-in-to-azure-devops-and-teams) · [Editor setup](#set-up-claude-code-cursor-vs-code-codex-and-more) · [Tools](#tools-35-for-azure-devops-17-for-microsoft-teams) · [Troubleshooting](#troubleshooting) · [FAQ](#faq) · [Changelog](https://github.com/broisnees/azure-mcp/blob/master/CHANGELOG.md)
+**Contents:** [Quick start](#quick-start) · [Example prompts](#what-to-ask-your-ai-agent) · [Sign in](#sign-in-to-azure-devops-and-teams) · [Editor setup](#set-up-claude-code-cursor-vs-code-codex-and-more) · [Tools](#tools-35-for-azure-devops-17-for-microsoft-teams) · [Troubleshooting](#troubleshooting) · [FAQ](#faq) · [Changelog](https://github.com/broisnees/azure-devops-mcp/blob/master/CHANGELOG.md)
 
 ---
 
@@ -245,7 +245,7 @@ AUTHENTICATE FLAGS
 
 ### Microsoft Teams
 
-New in 2.0. If something is off in your tenant, please [open an issue](https://github.com/broisnees/azure-mcp/issues).
+New in 2.0. If something is off in your tenant, please [open an issue](https://github.com/broisnees/azure-devops-mcp/issues).
 
 - **Links work everywhere.** Use "Copy link" in Teams on a channel, post, reply, or chat and pass it as `link`. Both `teams.microsoft.com` and `teams.cloud.microsoft` are fine. Sending to a post or reply link answers in that thread.
 - **To a person:** `to` takes an email or an exact full name and uses our 1:1 chat. If a name is partial or two people share it, nothing is sent and the error lists the candidates with their emails.
@@ -383,6 +383,6 @@ No. It works with Azure DevOps Services at `dev.azure.com`.
 
 ## License
 
-[MIT](https://github.com/broisnees/azure-mcp/blob/master/LICENSE). Teams support is adapted from [floriscornel/teams-mcp](https://github.com/floriscornel/teams-mcp) (MIT). Its license is in `THIRD_PARTY_NOTICES.md`, included in this package.
+[MIT](https://github.com/broisnees/azure-devops-mcp/blob/master/LICENSE). Teams support is adapted from [floriscornel/teams-mcp](https://github.com/floriscornel/teams-mcp) (MIT). Its license is in `THIRD_PARTY_NOTICES.md`, included in this package.
 
 This is an independent project, not affiliated with or endorsed by Microsoft. Azure DevOps and Microsoft Teams are trademarks of Microsoft.

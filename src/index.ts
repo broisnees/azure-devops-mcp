@@ -65,7 +65,7 @@ QUICK START
      npx azure-board-mcp authenticate
 
 Credentials stored at ~/.azure-mcp-auth.json
-Docs: https://github.com/broisnees/azure-mcp
+Docs: https://github.com/broisnees/azure-devops-mcp
 `);
 }
 
