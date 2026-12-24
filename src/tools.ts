@@ -413,550 +413,113 @@ export const TOOLS: Tool[] = [
   tool("create_release", "Create and start a classic release.", { definitionId: N, description: S }, ["definitionId"]),
 ];
 
-export const TOOLS: Tool[] = [
-  {
-    name: "auth_status",
-    description: "Check credentials and list available projects. Call on 401 errors.",
-    inputSchema: { type: "object", properties: {} },
-  },
-  {
-    name: "switch_project",
-    description: "List all projects or switch the active one. Call first if no project is set.",
-    inputSchema: {
-      type: "object",
-      properties: { project: { type: "string", description: "Project name (omit to list all)" } },
-    },
-  },
-  {
-    name: "list_work_items",
-    description: "List/search work items. Filters: mine, sprint, state, type, keyword.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        mine: { type: "boolean", description: "Only my open items" },
-        sprint: { type: "boolean", description: "Only current sprint items" },
-        state: { type: "string", enum: WI_STATES },
-        type: { type: "string", enum: WI_TYPES },
-        keyword: { type: "string", description: "Search title and description" },
-        top: { type: "number", description: "Page size (default 15, max 50)" },
-        skip: { type: "number", description: "Skip N results for pagination (default 0)" },
-      },
-    },
-  },
-  {
-    name: "get_work_item",
-    description: "Get full detail for one work item — fields, comments, linked PRs/builds.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        id: { type: "number", description: "Work item ID" },
-        images: { type: "boolean", description: "Include inline images (slow, large — default false)" },
-      },
-      required: ["id"],
-    },
-  },
-  {
-    name: "create_work_item",
-    description: "Create a work item (task, bug, story, epic, etc).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        type: { type: "string", enum: WI_TYPES },
-        title: { type: "string" },
-        description: { type: "string" },
-        assignedTo: { type: "string", description: "Email or display name" },
-        priority: { type: "number", enum: [1, 2, 3, 4], description: "1=Critical 4=Low" },
-        state: { type: "string", enum: WI_STATES },
-        iterationPath: { type: "string", description: "Sprint path" },
-        areaPath: { type: "string" },
-        parentId: { type: "number" },
-        storyPoints: { type: "number" },
-        tags: { type: "string", description: "Semicolon-separated" },
-        acceptanceCriteria: { type: "string" },
-        reproSteps: { type: "string", description: "Bug only" },
-      },
-      required: ["type", "title"],
-    },
-  },
-  {
-    name: "update_work_item",
-    description: "Update fields on a work item. Only supply fields to change.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        id: { type: "number" },
-        title: { type: "string" },
-        state: { type: "string", enum: WI_STATES },
-        assignedTo: { type: "string", description: "Empty string to unassign" },
-        priority: { type: "number", enum: [1, 2, 3, 4] },
-        iterationPath: { type: "string" },
-        areaPath: { type: "string" },
-        storyPoints: { type: "number" },
-        tags: { type: "string" },
-        comment: { type: "string", description: "Append a discussion comment" },
-      },
-      required: ["id"],
-    },
-  },
-  {
-    name: "add_comment",
-    description: "Post a discussion comment on a work item.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        workItemId: { type: "number" },
-        text: { type: "string" },
-      },
-      required: ["workItemId", "text"],
-    },
-  },
-  {
-    name: "list_comments",
-    description: "List discussion comments on a work item, with their IDs (needed to edit/delete).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        workItemId: { type: "number" },
-      },
-      required: ["workItemId"],
-    },
-  },
-  {
-    name: "update_comment",
-    description: "Edit an existing discussion comment. Get the commentId from list_comments.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        workItemId: { type: "number" },
-        commentId: { type: "number" },
-        text: { type: "string", description: "New comment text (replaces the old)" },
-      },
-      required: ["workItemId", "commentId", "text"],
-    },
-  },
-  {
-    name: "delete_comment",
-    description: "Delete a discussion comment. Get the commentId from list_comments.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        workItemId: { type: "number" },
-        commentId: { type: "number" },
-      },
-      required: ["workItemId", "commentId"],
-    },
-  },
-  {
-    name: "delete_work_item",
-    description: "Delete a work item. By default moves to Recycle Bin (recoverable); pass destroy:true to permanently delete.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        id: { type: "number" },
-        destroy: { type: "boolean", description: "Permanently destroy instead of recycle bin (default false)" },
-      },
-      required: ["id"],
-    },
-  },
-  {
-    name: "list_child_work_items",
-    description: "List the child work items (subtasks) of a work item with state, assignee and points.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        id: { type: "number", description: "Parent work item ID" },
-        recursive: { type: "boolean", description: "Walk the whole subtree, not just direct children (default false)" },
-      },
-      required: ["id"],
-    },
-  },
-  {
-    name: "link_work_items",
-    description: "Link two work items (parent/child, related, dependency).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        sourceId: { type: "number" },
-        targetId: { type: "number" },
-        linkType: { type: "string", enum: LINK_TYPES },
-        comment: { type: "string" },
-      },
-      required: ["sourceId", "targetId", "linkType"],
-    },
-  },
-  {
-    name: "query_wiql",
-    description: "Run a raw WIQL query for advanced filtering.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        wiql: { type: "string" },
-        top: { type: "number", description: "Page size (default 15, max 50)" },
-        skip: { type: "number", description: "Skip N results for pagination (default 0)" },
-      },
-      required: ["wiql"],
-    },
-  },
-  {
-    name: "list_repos",
-    description: "List all Git repositories in the project.",
-    inputSchema: { type: "object", properties: {} },
-  },
-  {
-    name: "list_commits",
-    description: "List recent commits in a repository.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        repo: { type: "string" },
-        branch: { type: "string" },
-        top: { type: "number", description: "Page size (default 20, max 50)" },
-        skip: { type: "number", description: "Skip N commits for pagination (default 0)" },
-      },
-      required: ["repo"],
-    },
-  },
-  {
-    name: "get_file",
-    description: "Read a file from a repository (up to 500 lines).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        repo: { type: "string" },
-        path: { type: "string", description: "e.g. /src/index.ts" },
-        branch: { type: "string" },
-      },
-      required: ["repo", "path"],
-    },
-  },
-  {
-    name: "list_files",
-    description: "List files/folders in a repository directory.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        repo: { type: "string" },
-        path: { type: "string", description: "Directory path (default: /)" },
-        branch: { type: "string" },
-      },
-      required: ["repo"],
-    },
-  },
-  {
-    name: "list_pull_requests",
-    description: "List pull requests with status, branch, and reviewer votes.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        repo: { type: "string" },
-        status: { type: "string", enum: PR_STATUSES, description: "Default: active" },
-        top: { type: "number", description: "Page size (default 20, max 50)" },
-        skip: { type: "number", description: "Skip N PRs for pagination (default 0)" },
-      },
-      required: ["repo"],
-    },
-  },
-  {
-    name: "create_pr",
-    description: "Create a pull request.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        repo: { type: "string" },
-        title: { type: "string" },
-        sourceBranch: { type: "string" },
-        targetBranch: { type: "string", description: "Default: the repo's default branch" },
-        description: { type: "string" },
-        isDraft: { type: "boolean" },
-        reviewers: { type: "array", items: { type: "string" }, description: "Email addresses" },
-        workItemIds: { type: "array", items: { type: "number" } },
-        autoComplete: { type: "boolean", description: "Merge (squash, delete source branch) once policies pass" },
-      },
-      required: ["repo", "title", "sourceBranch"],
-    },
-  },
-  {
-    name: "get_pull_request",
-    description: "Full detail for one PR: description, branches, merge status, reviewers and votes, linked work items, changed files, open thread count.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        repo: { type: "string" },
-        id: { type: "number", description: "Pull request ID" },
-      },
-      required: ["repo", "id"],
-    },
-  },
-  {
-    name: "list_pr_comments",
-    description: "List PR comment threads with file/line context, status, and every reply. Thread IDs are needed to reply or resolve.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        repo: { type: "string" },
-        id: { type: "number", description: "Pull request ID" },
-        includeResolved: { type: "boolean", description: "Include fixed/closed threads (default true)" },
-      },
-      required: ["repo", "id"],
-    },
-  },
-  {
-    name: "add_pr_comment",
-    description: "Comment on a PR. Pass threadId to reply in a thread, filePath (+line) for an inline file comment, or neither for a general comment.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        repo: { type: "string" },
-        id: { type: "number", description: "Pull request ID" },
-        text: { type: "string", description: "Markdown" },
-        threadId: { type: "number", description: "Reply to this thread" },
-        filePath: { type: "string", description: "Comment on this file (e.g. /src/app.ts)" },
-        line: { type: "number", description: "Line in the new version of the file" },
-      },
-      required: ["repo", "id", "text"],
-    },
-  },
-  {
-    name: "update_pr_thread",
-    description: "Set a PR comment thread's status, e.g. resolve it (fixed) or reopen it (active).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        repo: { type: "string" },
-        id: { type: "number", description: "Pull request ID" },
-        threadId: { type: "number" },
-        status: { type: "string", enum: THREAD_STATUSES },
-      },
-      required: ["repo", "id", "threadId", "status"],
-    },
-  },
-  {
-    name: "vote_pr",
-    description: "Vote on a PR as the signed-in user: approve, approve_with_suggestions, wait_for_author, reject, or reset.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        repo: { type: "string" },
-        id: { type: "number", description: "Pull request ID" },
-        vote: { type: "string", enum: Object.keys(PR_VOTES) },
-      },
-      required: ["repo", "id", "vote"],
-    },
-  },
-  {
-    name: "manage_pr_reviewers",
-    description: "Add or remove PR reviewers by email, UPN, or identity ID.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        repo: { type: "string" },
-        id: { type: "number", description: "Pull request ID" },
-        add: { type: "array", items: { type: "string" } },
-        remove: { type: "array", items: { type: "string" } },
-        required: { type: "boolean", description: "Mark added reviewers as required (default false)" },
-      },
-      required: ["repo", "id"],
-    },
-  },
-  {
-    name: "update_pr",
-    description: "Edit a PR (title, description, draft), set auto-complete, complete (merge), abandon, or reactivate it.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        repo: { type: "string" },
-        id: { type: "number", description: "Pull request ID" },
-        title: { type: "string" },
-        description: { type: "string" },
-        isDraft: { type: "boolean", description: "false publishes a draft" },
-        action: {
-          type: "string",
-          enum: ["complete", "abandon", "reactivate", "auto_complete", "cancel_auto_complete"],
-          description: "complete merges now; auto_complete merges once policies pass",
-        },
-        mergeStrategy: { type: "string", enum: MERGE_STRATEGIES, description: "For complete/auto_complete (default squash)" },
-        deleteSourceBranch: { type: "boolean", description: "For complete/auto_complete (default true)" },
-        mergeMessage: { type: "string", description: "Merge commit message for complete/auto_complete" },
-      },
-      required: ["repo", "id"],
-    },
-  },
-  {
-    name: "list_branches",
-    description: "List a repo's branches with ahead/behind counts against the default branch.",
-    inputSchema: {
-      type: "object",
-      properties: { repo: { type: "string" } },
-      required: ["repo"],
-    },
-  },
-  {
-    name: "list_pipelines",
-    description: "List all CI/CD pipeline definitions.",
-    inputSchema: { type: "object", properties: {} },
-  },
-  {
-    name: "list_builds",
-    description: "List recent build runs with status, result, and link.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        pipelineId: { type: "number" },
-        branch: { type: "string" },
-        status: { type: "string", enum: BUILD_STATUSES },
-        result: { type: "string", enum: BUILD_RESULTS },
-        top: { type: "number", description: "Default 10" },
-      },
-    },
-  },
-  {
-    name: "run_pipeline",
-    description: "Trigger a pipeline run.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        pipelineId: { type: "number" },
-        branch: { type: "string" },
-        variables: { type: "object", additionalProperties: { type: "string" } },
-      },
-      required: ["pipelineId"],
-    },
-  },
-  {
-    name: "get_build_logs",
-    description: "Get pipeline/build logs. With no logId or step, returns the full logs and error messages of every failed step, or the list of step logs if nothing failed.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        buildId: { type: "number" },
-        logId: { type: "number", description: "A specific log ID (from the step list)" },
-        step: { type: "string", description: "Step/task/job name (case-insensitive substring), e.g. \"npm test\"" },
-        tail: { type: "number", description: "Only the last N lines (default: whole log)" },
-      },
-      required: ["buildId"],
-    },
-  },
-  {
-    name: "get_sprint",
-    description: "Get current sprint — name, dates, and team capacity.",
-    inputSchema: {
-      type: "object",
-      properties: { team: { type: "string", description: "Default: first team" } },
-    },
-  },
-  {
-    name: "list_sprints",
-    description: "List all sprints with start/end dates.",
-    inputSchema: {
-      type: "object",
-      properties: { team: { type: "string", description: "Default: first team" } },
-    },
-  },
-  {
-    name: "get_backlog",
-    description: "Show the ordered product backlog (priority-ranked work items).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        team: { type: "string", description: "Default: first team" },
-        level: { type: "string", description: "Backlog level (e.g. Microsoft.RequirementCategory, Microsoft.EpicCategory). Omit for default." },
-        top: { type: "number", description: "Page size (default 20, max 50)" },
-        skip: { type: "number", description: "Skip N for pagination (default 0)" },
-      },
-    },
-  },
-  {
-    name: "get_work_item_history",
-    description: "Show the change history of a work item — what fields changed, when, and by whom.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        id: { type: "number", description: "Work item ID" },
-        top: { type: "number", description: "Most recent N revisions (default 15)" },
-      },
-      required: ["id"],
-    },
-  },
-  {
-    name: "list_team_members",
-    description: "List members of a team (display name, email, admin flag).",
-    inputSchema: {
-      type: "object",
-      properties: { team: { type: "string", description: "Default: first team" } },
-    },
-  },
-  {
-    name: "list_paths",
-    description: "List area or iteration paths — use these exact values for areaPath/iterationPath on create/update.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        kind: { type: "string", enum: ["area", "iteration"], description: "Which path tree to list" },
-      },
-      required: ["kind"],
-    },
-  },
-  {
-    name: "get_board",
-    description: "Show a team's Kanban board columns and their state mappings.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        team: { type: "string", description: "Default: first team" },
-        board: { type: "string", description: "Board name/id (omit for first board)" },
-      },
-    },
-  },
-  {
-    name: "get_build_timeline",
-    description: "Show a build's step-by-step timeline — which stage/job/task failed, with error/warning counts.",
-    inputSchema: {
-      type: "object",
-      properties: { buildId: { type: "number" } },
-      required: ["buildId"],
-    },
-  },
-  {
-    name: "cancel_build",
-    description: "Cancel an in-progress build run.",
-    inputSchema: {
-      type: "object",
-      properties: { buildId: { type: "number" } },
-      required: ["buildId"],
-    },
-  },
-  {
-    name: "list_releases",
-    description: "List recent releases with environment deployment status.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        definitionId: { type: "number", description: "Filter by release definition" },
-        status: { type: "string", enum: RELEASE_STATUSES },
-        top: { type: "number", description: "Default 10" },
-      },
-    },
-  },
-  {
-    name: "create_release",
-    description: "Create (and trigger) a release from a release definition.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        definitionId: { type: "number" },
-        description: { type: "string" },
-      },
-      required: ["definitionId"],
-    },
-  },
-];
+/** Names from 1.x. Not listed, but calls to them still work. */
+export const RENAMED: Record<string, (a: Args) => [string, Args]> = {
+  list_child_work_items: ({ id, recursive: _, ...a }) => ["list_work_items", { ...a, parentId: id }],
+  list_comments: (a) => ["get_work_item", a],
+  update_comment: (a) => ["add_comment", a],
+  get_work_item_history: ({ top: _, ...a }) => ["get_work_item", { ...a, history: true }],
+  list_sprints: (a) => ["get_sprint", { ...a, all: true }],
+  list_files: (a) => ["get_file", a],
+  list_pr_comments: ({ repo: _, includeResolved, ...a }) => ["get_pull_request", { ...a, resolved: includeResolved ?? true }],
+  update_pr_thread: ({ repo: _, ...a }) => ["add_pr_comment", a],
+  manage_pr_reviewers: ({ repo: _, add, remove, required, ...a }) =>
+    ["update_pr", { ...a, addReviewers: add, removeReviewers: remove, requiredReviewers: required }],
+  get_build_logs: (a) => ["get_build", a],
+  get_build_timeline: (a) => ["get_build", a],
+  // Same tool, but 1.x took the raw relation name
+  link_work_items: (a) => ["link_work_items", { ...a, linkType: Object.entries(LINKS).find(([, rel]) => rel === a["linkType"])?.[0] ?? a["linkType"] }],
+};
 
 // ═════════════════════════════════════════════════════════════════════════════
 // Handler
 // ═════════════════════════════════════════════════════════════════════════════
 
-export async function handleTool(
-  client: AzureDevOpsClient,
+const br = (r: string) => r.replace("refs/heads/", "");
+const day = (iso?: string | null) => iso?.slice(0, 10) ?? "?";
+const minute = (iso?: string | null) => iso?.slice(0, 16).replace("T", " ") ?? "?";
+const skipOf = (a: Args) => Math.max(0, Math.floor(opt<number>(a, "skip") ?? 0));
+const html = (a: Args, k: string) => {
+  const v = opt<string>(a, k);
+  return v === undefined ? undefined : v && markdownToHtml(v);
+};
+
+/** "me" → my email, since work item fields want a real identity. */
+async function person(client: AzureDevOpsClient, who: string | undefined): Promise<string | undefined> {
+  if (who?.toLowerCase() !== "me") return who;
+  const me = await client.getMe();
+  return me.email ?? me.name;
+}
+
+async function workItemInput(client: AzureDevOpsClient, a: Args) {
+  return {
+    title: opt<string>(a, "title"),
+    description: html(a, "description"),
+    acceptanceCriteria: html(a, "acceptanceCriteria"),
+    reproSteps: html(a, "reproSteps"),
+    state: opt<string>(a, "state"),
+    assignedTo: await person(client, opt<string>(a, "assignedTo")),
+    priority: opt<number>(a, "priority"),
+    storyPoints: opt<number>(a, "storyPoints"),
+    originalEstimate: opt<number>(a, "originalEstimate"),
+    remainingWork: opt<number>(a, "remainingWork"),
+    iterationPath: opt<string>(a, "iterationPath"),
+    areaPath: opt<string>(a, "areaPath"),
+    tags: opt<string>(a, "tags"),
+    parentId: opt<number>(a, "parentId"),
+    fields: opt<Record<string, unknown>>(a, "fields"),
+  };
+}
+
+/** Say what the valid names are when a state or type filter can't match anything. */
+async function checkStateAndType(client: AzureDevOpsClient, state?: string, type?: string): Promise<string | undefined> {
+  if (!state && !type) return undefined;
+  const types = await client.listWorkItemTypes().catch(() => []);
+  const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+  const chosen = type ? types.filter((t) => same(t.name, type)) : types;
+  if (type && types.length && !chosen.length) {
+    return `This project has no work item type "${type}". Types: ${types.map((t) => t.name).join(", ")}`;
+  }
+  const states = [...new Set(chosen.flatMap((t) => t.states ?? []).map((s) => s.name))];
+  if (state && states.length && !states.some((s) => same(s, state))) {
+    return `${type ? `${type} has` : "This project has"} no state "${state}". States: ${states.join(", ")}`;
+  }
+  return undefined;
+}
+
+async function history(client: AzureDevOpsClient, id: number): Promise<string> {
+  const NOISE = new Set([
+    "Rev", "AuthorizedDate", "RevisedDate", "ChangedDate", "Watermark", "AuthorizedAs", "PersonId", "ChangedBy",
+    "StateChangeDate", "CommentCount", "BoardColumnDone", "ActivatedDate", "ActivatedBy", "ResolvedDate", "ResolvedBy", "ClosedDate", "ClosedBy",
+  ]);
+  const val = (v: unknown) => {
+    if (v == null || v === "") return "(empty)";
+    const t = typeof v === "object" && "displayName" in v ? String(v.displayName) : stripHtml(String(v));
+    return t.length > 200 ? `${t.slice(0, 200)}...` : t;
+  };
+  const blocks = (await client.getWorkItemHistory(id)).reverse().flatMap((u) => {
+    const changes = Object.entries(u.fields)
+      .map(([k, d]) => [k.split(".").pop()!, d] as const)
+      .filter(([k]) => !NOISE.has(k))
+      .map(([k, d]) => (k === "History" ? `  Comment: ${val(d.newValue)}` : `  ${k}: ${val(d.oldValue)} → ${val(d.newValue)}`));
+    // revisedDate is when a revision was replaced (9999 for the latest). ChangedDate is when it happened
+    const at = String(u.fields["System.ChangedDate"]?.newValue ?? u.revisedDate);
+    return changes.length ? [`[${minute(at)}] ${u.revisedBy?.displayName ?? "?"}\n${changes.join("\n")}`] : [];
+  });
+  const shown = blocks.slice(0, 50);
+  const rest = blocks.length - shown.length;
+  return `## History, newest first\n${shown.join("\n") || "No changes."}${rest ? `\n(${rest} older changes left out)` : ""}`;
+}
+
+function fmtThread(t: PullRequestThread): string {
+  const c = t.threadContext;
+  const line = c?.rightFileStart?.line ?? c?.leftFileStart?.line;
+  const comments = t.comments
+    .filter((x) => x.commentType === "text" && !x.isDeleted)
+    .map((x) => `  ${x.author.displayName} · ${minute(x.publishedDate)}\n${indent(x.content ?? "", 4)}`);
+  return `Thread ${t.id} [${t.status ?? "no status"}] ${c?.filePath ? `${c.filePath}${line ? `:${line}` : ""}` : "general"}\n${comments.join("\n")}`;
+}
+
   name: string,
   args: Record<string, unknown>,
 ): Promise<CallToolResult> {
