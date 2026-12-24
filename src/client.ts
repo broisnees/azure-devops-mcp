@@ -2,10 +2,10 @@
 // Docs: https://learn.microsoft.com/en-us/rest/api/azure/devops
 // API version pinned to 7.1 across all endpoints
 
-import { buildAuthHeader, type StoredAuth } from "./auth.ts";
+import type { AuthSession, StoredAuth } from "./auth.ts";
 import { Cache, TTL } from "./cache.ts";
-
-export type { StoredAuth as AzureConfig };
+import { MAX_RETRIES, NetworkError, retryDelay, send, sleep } from "./http.ts";
+import { ApiError, pick, sniff } from "./tool.ts";
 
 // ═════════════════════════════════════════════════════════════════════════════
 // Work Items
@@ -21,12 +21,6 @@ export interface WorkItem {
     attributes: Record<string, unknown>;
   }>;
   url: string;
-}
-
-export interface WorkItemAttachment {
-  name: string;
-  url: string;
-  comment?: string;
 }
 
 export interface WorkItemCreate {
@@ -49,6 +43,7 @@ export interface WorkItemCreate {
   reproSteps?: string; // Bug-specific
   systemInfo?: string; // Bug-specific
   activity?: string; // Task activity type
+  fields?: Record<string, unknown>; // anything else, by reference name
 }
 
 export interface WorkItemUpdate {
@@ -68,7 +63,10 @@ export interface WorkItemUpdate {
   acceptanceCriteria?: string;
   startDate?: string;
   targetDate?: string;
+  parentId?: number; // 0 removes the parent
+  reproSteps?: string;
   comment?: string; // Discussion comment / history entry
+  fields?: Record<string, unknown>; // anything else, by reference name
 }
 
 export interface WorkItemComment {
@@ -86,30 +84,12 @@ export interface WorkItemType {
   color: string;
   icon: { url: string };
   isDisabled: boolean;
-}
-
-export interface WorkItemField {
-  referenceName: string;
-  name: string;
-  type: string;
-  required: boolean;
-  readOnly: boolean;
-  description: string;
-  allowedValues?: string[];
-  defaultValue?: unknown;
-}
-
-export interface WorkItemTypeField {
-  referenceName: string;
-  name: string;
-  required: boolean;
-  defaultValue?: unknown;
-  allowedValues?: string[];
-  helpText?: string;
+  states?: Array<{ name: string; category: string }>;
 }
 
 export interface QueryResult {
-  workItems: Array<{ id: number; url: string }>;
+  workItems?: Array<{ id: number; url: string }>;
+  workItemRelations?: Array<{ target?: { id: number } }>;
   columns: Array<{ referenceName: string; name: string }>;
 }
 
@@ -161,17 +141,6 @@ export interface Iteration {
   };
 }
 
-export interface BacklogItem {
-  id: number;
-  title: string;
-  type: string;
-  state: string;
-  assignedTo: string;
-  priority: number | null;
-  storyPoints: number | null;
-  order: number;
-}
-
 export interface BoardColumn {
   id: string;
   name: string;
@@ -203,7 +172,7 @@ export interface Branch {
   isBaseVersion: boolean;
   aheadCount: number;
   behindCount: number;
-  creator: { displayName: string; uniqueName: string };
+  commit?: { committer?: { name: string; date: string } };
 }
 
 export interface PullRequest {
@@ -220,7 +189,7 @@ export interface PullRequest {
   isDraft: boolean;
   reviewers: Array<{ id: string; displayName: string; uniqueName?: string; vote: number; isRequired?: boolean }>;
   url: string;
-  repository?: { id: string; name: string; webUrl?: string };
+  repository?: { id: string; name: string; webUrl?: string; project?: { name: string } };
   lastMergeSourceCommit?: { commitId: string };
   autoCompleteSetBy?: { displayName: string };
   completionOptions?: { mergeStrategy?: string; deleteSourceBranch?: boolean };
@@ -294,13 +263,6 @@ export interface Build {
   _links: { web: { href: string } };
 }
 
-export interface BuildLog {
-  id: number;
-  type: string;
-  url: string;
-  lineCount: number;
-}
-
 export interface BuildTimeline {
   id: string;
   records: Array<{
@@ -367,15 +329,6 @@ export interface Release {
 // Profile & Project
 // ═════════════════════════════════════════════════════════════════════════════
 
-export interface UserProfile {
-  id: string;
-  displayName: string;
-  publicAlias: string;
-  emailAddress: string;
-  coreRevision: number;
-  timeZone: string;
-}
-
 export interface ProjectInfo {
   id: string;
   name: string;
@@ -388,6 +341,7 @@ export interface ProjectInfo {
     versioncontrol: { sourceControlType: string };
     processTemplate: { templateName: string; templateTypeId: string };
   };
+  defaultTeam?: { id: string; name: string };
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -395,7 +349,7 @@ export interface ProjectInfo {
 // ═════════════════════════════════════════════════════════════════════════════
 
 type PatchOp = {
-  op: "add" | "replace" | "remove";
+  op: "add" | "replace" | "remove" | "test";
   path: string;
   value?: unknown;
 };
@@ -421,24 +375,13 @@ export const LIST_FIELDS = [
   "Microsoft.VSTS.Common.Priority",
 ] as const;
 
+const MAX_IMAGE = 3_750_000; // bytes. Base64 makes that 5 MB, the most a model accepts
+
 /** Max work-item IDs fetched per WIQL query when paginating (IDs are cheap). */
 const WIQL_ID_CAP = 500;
 
-// ── Transient-failure retry ───────────────────────────────────────────────────
-// Azure DevOps throttles aggressively (429) and occasionally returns gateway
-// errors. These are transient — retry with exponential backoff + jitter rather
-// than surfacing a hard failure to the model.
+// Azure DevOps throttles aggressively and sometimes answers with a gateway error. Both pass.
 const RETRYABLE = new Set([429, 502, 503, 504]);
-const MAX_RETRIES = 3;
-const BACKOFF_BASE_MS = 300;
-
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-/** Exponential backoff with jitter: ~300ms, ~600ms, ~1200ms (±25%). */
-function backoffMs(attempt: number): number {
-  const base = BACKOFF_BASE_MS * 2 ** attempt;
-  return Math.round(base * (0.75 + Math.random() * 0.5));
-}
 
 /**
  * Escape a value for safe interpolation into a single-quoted WIQL string
@@ -449,31 +392,65 @@ function wiqlEsc(value: string): string {
   return value.replace(/'/g, "''");
 }
 
+const enc = encodeURIComponent;
+const withRefsHeads = (branch: string) => (branch.startsWith("refs/") ? branch : `refs/heads/${branch}`);
+const isSha = (ref: string) => /^[0-9a-f]{40}$/i.test(ref);
+
+/** Work item HTML can embed images from anywhere, so credentials only go to DevOps hosts. */
+function isAzureHost(url: string): boolean {
+  const { protocol, hostname } = new URL(url);
+  return protocol === "https:" && /(^|\.)(dev\.azure\.com|visualstudio\.com)$/i.test(hostname);
+}
+
+const version = (ref?: string): Record<string, string> => ref ? {
+  "versionDescriptor.version": ref.replace(/^refs\/heads\//, ""),
+  "versionDescriptor.versionType": isSha(ref) ? "commit" : "branch",
+} : {};
+
+/** "\\Proj\\Iteration\\Sprint 1" → "Proj\\Sprint 1", the form work item fields take. */
+const fieldPath = (path: string) => path.replace(/^\\/, "").replace(/^([^\\]+)\\(?:Area|Iteration)(?=\\|$)/, "$1");
+
+/** Turn a failed response into one readable line. */
+async function check(res: Response, method: string, url: string): Promise<void> {
+  // Bad credentials get a 203 with the HTML sign-in page instead of a 401
+  if (res.status === 203) throw new ApiError(401, "Azure DevOps did not accept the credentials");
+  if (res.ok) return;
+  const body = await res.text();
+  let message = body.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(0, 300);
+  try { message = (JSON.parse(body) as { message?: string }).message ?? message; } catch { /* not JSON */ }
+  const path = decodeURIComponent(new URL(url).pathname).replace(/^.*?\/_apis\//, "");
+  throw new ApiError(res.status, `${message || res.statusText} (${res.status} on ${method} ${path})`);
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 // Client
 // ═════════════════════════════════════════════════════════════════════════════
 
 export class AzureDevOpsClient {
-  private readonly base: string;
-  private readonly vsrmBase: string;
-  private readonly headers: Record<string, string>;
-  private readonly cfg: StoredAuth;
-  readonly cache: Cache;
+  // Auth is part of every request, added in request()
+  private readonly headers = { "Content-Type": "application/json", Accept: "application/json" };
+  readonly cache = new Cache();
 
-  constructor(cfg: StoredAuth) {
-    this.cfg = cfg;
-    this.base = `https://dev.azure.com/${cfg.org}`;
-    this.vsrmBase = `https://vsrm.dev.azure.com/${cfg.org}`;
-    this.headers = {
-      Authorization: buildAuthHeader(cfg),
-      "Content-Type": "application/json",
-      Accept: "application/json",
-    };
-    this.cache = new Cache();
-  }
+  constructor(private readonly session: AuthSession) {}
+
+  // Read from the session each time: sign_in can change the account while running
+  private get cfg(): StoredAuth { return this.session.ado; }
+  private get base(): string { return `https://dev.azure.com/${enc(this.cfg.org)}`; }
+  private get vsrmBase(): string { return `https://vsrm.dev.azure.com/${enc(this.cfg.org)}`; }
 
   get org(): string { return this.cfg.org; }
   get project(): string | undefined { return this.cfg.project; }
+  get fromEnv(): boolean { return this.session.fromEnv; }
+
+  // ── Links for people ───────────────────────────────────────────────────────
+
+  // Items can belong to another project than the active one, so the link uses their own
+  workItemUrl(wi: WorkItem): string {
+    return `${this.base}/${enc(String(wi.fields["System.TeamProject"] ?? this.requireProject()))}/_workitems/edit/${wi.id}`;
+  }
+  pullRequestUrl(pr: PullRequest, repo = pr.repository): string {
+    return `${this.base}/${enc(repo?.project?.name ?? this.requireProject())}/_git/${enc(repo?.name ?? "")}/pullrequest/${pr.pullRequestId}`;
+  }
 
   /** Throws a friendly error if no project has been selected yet. */
   private requireProject(): string {
@@ -487,124 +464,76 @@ export class AzureDevOpsClient {
 
   /** Persist a newly selected project into the stored auth file. */
   async setProject(project: string): Promise<void> {
-    const { writeFile } = await import("node:fs/promises");
-    const { join } = await import("node:path");
-    const authFile = join(process.env["HOME"] ?? "~", ".azure-mcp-auth.json");
-    this.cfg.project = project;
-    await writeFile(authFile, JSON.stringify(this.cfg, null, 2), { mode: 0o600 });
+    await this.session.setProject(project);
     this.cache.invalidate(); // stale project context
   }
 
   // ── HTTP primitives ────────────────────────────────────────────────────────
 
   /**
-   * fetch() with automatic retry on transient failures (429 + gateway errors)
-   * and network exceptions. Honors the `Retry-After` header when present,
-   * otherwise falls back to exponential backoff. Returns the final Response —
-   * callers handle non-retryable error statuses themselves.
+   * One API call: adds credentials, renews them once when rejected, and waits out short
+   * failures. Writes are only repeated on 429, where nothing happened yet. After a dropped
+   * connection the write may have gone through, and a repeat would duplicate it.
    */
-  private async request(url: string, init?: RequestInit): Promise<Response> {
-    let lastErr: unknown;
-    for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+  private async request(url: string, init: RequestInit = {}, isRead = !init.method): Promise<Response> {
+    let auth = isAzureHost(url) ? await this.session.adoHeader() : undefined;
+    let renewed = false;
+    for (let attempt = 0; ; attempt++) {
+      let res: Response | undefined;
       try {
-        const res = await fetch(url, init);
-        if (RETRYABLE.has(res.status) && attempt < MAX_RETRIES) {
-          const retryAfter = Number(res.headers.get("retry-after"));
-          const delay =
-            Number.isFinite(retryAfter) && retryAfter > 0
-              ? retryAfter * 1000
-              : backoffMs(attempt);
-          await sleep(delay);
-          continue;
-        }
-        return res;
+        res = await send(url, {
+          ...init,
+          headers: { ...(init.headers as Record<string, string>), ...(auth ? { Authorization: auth } : {}) },
+        }, isRead);
       } catch (e) {
-        lastErr = e; // network error — retry
-        if (attempt >= MAX_RETRIES) break;
-        await sleep(backoffMs(attempt));
+        if (!isRead || attempt >= MAX_RETRIES || (e as NetworkError).timedOut) throw e;
       }
+      if (res && (res.status === 401 || res.status === 203) && auth && !renewed) {
+        renewed = true;
+        const fresh = await this.session.renewAdo(auth);
+        if (fresh) { auth = fresh; attempt--; continue; }
+      }
+      if (res && !(res.status === 429 || (isRead && RETRYABLE.has(res.status)))) return res;
+      const wait = retryDelay(res, attempt);
+      if (res && (attempt >= MAX_RETRIES || wait === undefined)) {
+        if (res.status === 429) throw new ApiError(429, `Azure DevOps is throttling this account. Try again in ${res.headers.get("retry-after") ?? 60}s`);
+        return res;
+      }
+      await sleep(wait!);
     }
-    throw lastErr instanceof Error
-      ? lastErr
-      : new Error(`Request to ${url} failed after ${MAX_RETRIES} retries`);
   }
 
-  private async get<T>(url: string): Promise<T> {
-    const res = await this.request(url, { headers: this.headers });
-    if (!res.ok) {
-      const body = await res.text();
-      throw new Error(`GET ${url} → ${res.status}: ${body}`);
+  private async json<T>(method: string, url: string, body?: unknown, opts: { contentType?: string; isRead?: boolean } = {}): Promise<T> {
+    const init: RequestInit | undefined = method === "GET" ? { headers: this.headers } : {
+      method,
+      headers: { ...this.headers, ...(opts.contentType ? { "Content-Type": opts.contentType } : {}) },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    };
+    const res = await this.request(url, init, opts.isRead);
+    await check(res, method, url);
+    const text = await res.text();
+    try {
+      return (text ? JSON.parse(text) : undefined) as T;
+    } catch {
+      throw new Error(`Azure DevOps answered ${method} ${new URL(url).pathname} with a web page instead of data. A proxy or sign-in page may be in the way`);
     }
-    return res.json() as Promise<T>;
   }
 
-  private async post<T>(
-    url: string,
-    body: unknown,
-    extraHeaders?: Record<string, string>,
-  ): Promise<T> {
-    const res = await this.request(url, {
-      method: "POST",
-      headers: { ...this.headers, ...extraHeaders },
-      body: JSON.stringify(body),
-    });
-    if (!res.ok) {
-      const text = await res.text();
-      throw new Error(`POST ${url} → ${res.status}: ${text}`);
-    }
-    return res.json() as Promise<T>;
-  }
-
-  private async patch<T>(
-    url: string,
-    body: unknown,
-    contentType?: string,
-  ): Promise<T> {
-    const res = await this.request(url, {
-      method: "PATCH",
-      headers: {
-        ...this.headers,
-        "Content-Type": contentType ?? "application/json",
-      },
-      body: JSON.stringify(body),
-    });
-    if (!res.ok) {
-      const text = await res.text();
-      throw new Error(`PATCH ${url} → ${res.status}: ${text}`);
-    }
-    return res.json() as Promise<T>;
-  }
-
-  private async put<T>(url: string, body: unknown): Promise<T> {
-    const res = await this.request(url, {
-      method: "PUT",
-      headers: this.headers,
-      body: JSON.stringify(body),
-    });
-    if (!res.ok) {
-      const text = await res.text();
-      throw new Error(`PUT ${url} → ${res.status}: ${text}`);
-    }
-    return res.json() as Promise<T>;
-  }
-
-  private async del(url: string): Promise<void> {
-    const res = await this.request(url, { method: "DELETE", headers: this.headers });
-    if (!res.ok) {
-      const text = await res.text();
-      throw new Error(`DELETE ${url} → ${res.status}: ${text}`);
-    }
-  }
+  private get<T>(url: string) { return this.json<T>("GET", url); }
+  private post<T>(url: string, body: unknown, isRead?: boolean) { return this.json<T>("POST", url, body, { isRead }); }
+  private patch<T>(url: string, body: unknown, contentType?: string) { return this.json<T>("PATCH", url, body, { contentType }); }
+  private put<T>(url: string, body: unknown) { return this.json<T>("PUT", url, body); }
+  private del(url: string) { return this.json<void>("DELETE", url); }
 
   // URL builders — all call requireProject() so callers don't need to
   private apis(path: string) {
-    return `${this.base}/${this.requireProject()}/_apis/${path}`;
+    return `${this.base}/${enc(this.requireProject())}/_apis/${path}`;
   }
   private tapis(team: string, path: string) {
-    return `${this.base}/${this.requireProject()}/${encodeURIComponent(team)}/_apis/${path}`;
+    return `${this.base}/${enc(this.requireProject())}/${enc(team)}/_apis/${path}`;
   }
   private rmapis(path: string) {
-    return `${this.vsrmBase}/${this.requireProject()}/_apis/${path}`;
+    return `${this.vsrmBase}/${enc(this.requireProject())}/_apis/${path}`;
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
