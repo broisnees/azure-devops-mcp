@@ -1,42 +1,42 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.broisnischal/azure-mcp",
-  "title": "Azure Boards MCP",
-  "description": "Azure DevOps Boards work items over MCP (stdio). Requires Bun, org, project, and PAT.",
+  "title": "Azure DevOps and Teams MCP",
+  "description": "Azure DevOps and Microsoft Teams on one sign-in: work items, PRs, builds, chats, channels.",
   "repository": {
     "url": "https://github.com/broisnischal/azure-mcp",
     "source": "github"
   },
-  "version": "1.0.1",
+  "version": "2.0.0",
   "websiteUrl": "https://github.com/broisnischal/azure-mcp",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "azure-board-mcp",
-      "version": "1.0.1",
+      "version": "2.0.0",
       "transport": {
         "type": "stdio"
       },
       "environmentVariables": [
         {
           "name": "AZURE_ORG",
-          "description": "Azure DevOps organization name",
+          "description": "Azure DevOps organization name (only needed with AZURE_PAT)",
           "format": "string",
-          "isRequired": true,
+          "isRequired": false,
           "isSecret": false
         },
         {
           "name": "AZURE_PROJECT",
-          "description": "Azure DevOps project name",
+          "description": "Azure DevOps project name (only needed with AZURE_PAT)",
           "format": "string",
-          "isRequired": true,
+          "isRequired": false,
           "isSecret": false
         },
         {
           "name": "AZURE_PAT",
-          "description": "Personal access token (Work Items: Read & Write)",
+          "description": "Personal access token, instead of the browser sign-in. Covers Azure DevOps only.",
           "format": "string",
-          "isRequired": true,
+          "isRequired": false,
           "isSecret": true
         }
       ]

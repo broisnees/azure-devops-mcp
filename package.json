@@ -1,32 +1,55 @@
 {
   "name": "azure-board-mcp",
-  "version": "1.7.0",
-  "description": "MCP server for Azure DevOps — work items, builds, and PRs. Installable via npx/bunx with OAuth or PAT auth.",
+  "version": "2.0.0",
+  "description": "Azure DevOps MCP server with Microsoft Teams. Lets Claude, Cursor, VS Code and other AI agents work with Azure Boards work items, sprints, repos, pull requests, pipelines, Teams chats and channels. One Microsoft sign-in, no PAT needed.",
   "mcpName": "io.github.broisnischal/azure-mcp",
   "license": "MIT",
+  "homepage": "https://github.com/broisnees/azure-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/broisnees/azure-mcp/issues"
+  },
   "repository": {
     "type": "git",
-    "url": "https://github.com/broisnischal/azure-mcp.git"
+    "url": "git+https://github.com/broisnees/azure-mcp.git"
   },
   "keywords": [
     "mcp",
+    "mcp-server",
     "model-context-protocol",
     "azure-devops",
+    "azure-devops-mcp",
     "azure-boards",
-    "azure-pipelines"
+    "azure-repos",
+    "azure-pipelines",
+    "ado",
+    "work-items",
+    "pull-requests",
+    "code-review",
+    "sprint",
+    "ci-cd",
+    "microsoft-teams",
+    "teams-mcp",
+    "microsoft-graph",
+    "claude",
+    "claude-code",
+    "cursor",
+    "vscode",
+    "github-copilot",
+    "ai-agent"
   ],
   "engines": {
     "node": ">=18.0.0"
   },
   "type": "module",
-  "main": "./dist/index.js",
+  "main": "dist/index.js",
   "bin": {
-    "azure-mcp": "./dist/index.js",
-    "azure-board-mcp": "./dist/index.js"
+    "azure-mcp": "dist/index.js",
+    "azure-board-mcp": "dist/index.js"
   },
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "THIRD_PARTY_NOTICES.md"
   ],
   "dependencies": {
     "@modelcontextprotocol/sdk": "latest",
