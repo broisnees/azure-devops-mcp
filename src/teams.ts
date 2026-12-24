@@ -1,0 +1,319 @@
+// ─── Teams tool definitions & handlers ───────────────────────────────────────
+// Tool set based on floriscornel/teams-mcp (MIT), see THIRD_PARTY_NOTICES.md.
+// Chats and channels share one tool per action, so `chatId` or `teamId` + `channelId`
+// picks the target. The teams_ prefix keeps them apart from Azure DevOps teams.
+
+import { readFile, writeFile } from "node:fs/promises";
+import { basename, extname, resolve } from "node:path";
+import type { Tool, CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { missingTeamsScopes, type AuthSession } from "./auth.ts";
+import {
+  GraphError,
+  type Chat,
+  type Conversation,
+  type GraphClient,
+  type GraphUser,
+  type Member,
+  type Message,
+  type OutgoingMessage,
+} from "./graph.ts";
+import { sleep } from "./http.ts";
+import { ok, sniff, type Args } from "./tool.ts";
+import { isTeamsLink, parseTeamsLink } from "./teams-link.ts";
+import { hostedContentIds, toMarkdown, toTeamsHtml, type Mention } from "./teams-format.ts";
+
+const opt = <T>(a: Args, k: string): T | undefined => (a[k] != null && a[k] !== "" ? (a[k] as T) : undefined);
+
+function need(a: Args, k: string): string {
+  const v = opt<string>(a, k);
+  if (v === undefined) throw new Error(`${k} is required`);
+  return String(v);
+}
+
+function clamp(n: number | undefined, fallback: number, max: number): number {
+  return Math.min(max, Math.max(1, Math.floor(n ?? fallback)));
+}
+
+function date(a: Args, k: string): Date | undefined {
+  const v = opt<string>(a, k);
+  if (v === undefined) return undefined;
+  const d = new Date(v);
+  if (Number.isNaN(d.getTime())) throw new Error(`${k} is not a valid ISO date: ${v}`);
+  return d;
+}
+
+/** Swap a Teams link, in `link` or pasted where an ID goes, for the IDs inside it. */
+function expandLink(a: Args): Args {
+  const key = ["link", "chatId", "channelId", "teamId", "messageId", "parentId", "to"].find((k) => isTeamsLink(a[k]));
+  if (!key) {
+    if (opt(a, "link")) parseTeamsLink(String(a["link"])); // throws, saying what a link looks like
+    return a;
+  }
+  const { [key]: link, ...rest } = a;
+  const { users, ...ids } = parseTeamsLink(link as string);
+  if (!users) return { ...rest, ...ids };
+  if (users.length > 1) throw new Error(`This link names ${users.length} people. Open a group with teams_create_chat, users: ${users.join(", ")}`);
+  return { ...rest, to: users[0] };
+}
+
+function conversation(a: Args): Conversation {
+  const chatId = opt<string>(a, "chatId");
+  const teamId = opt<string>(a, "teamId");
+  const channelId = opt<string>(a, "channelId");
+  if (chatId && (teamId || channelId)) throw new Error("Pass chatId, or teamId + channelId, not both");
+  if (chatId) return { chatId };
+  if (teamId && channelId) return { teamId, channelId };
+  throw new Error("Pass a Teams link, chatId for a chat, or teamId + channelId for a channel");
+}
+
+/** Channel posts have threads. Chats don't, so a parentId there is a mistake worth naming. */
+function parent(a: Args, where: Conversation): string | undefined {
+  const parentId = opt<string>(a, "parentId");
+  if (parentId && "chatId" in where) throw new Error("parentId is only for channel threads. Chats have no replies.");
+  return parentId;
+}
+
+/** Where a new message goes. A link to a post or reply means its thread. */
+async function destination(graph: GraphClient, a: Args) {
+  const to = opt<string>(a, "to");
+  if (to) {
+    if (opt(a, "chatId") || opt(a, "teamId") || opt(a, "channelId") || opt(a, "parentId")) throw new Error("Pass to for a person, or a link or IDs for a chat or channel, not both");
+    const u = await graph.findPerson(to);
+    const where: Conversation = { chatId: await graph.directChat(u.id) };
+    return { where, under: undefined, label: Promise.resolve(`${u.displayName ?? to} <${u.mail ?? u.userPrincipalName ?? u.id}>`) };
+  }
+  const where = conversation(a);
+  const under = "chatId" in where ? parent(a, where) : opt<string>(a, "parentId") ?? opt<string>(a, "messageId");
+  return { where, under, label: graph.describe(where) };
+}
+
+/** Say who got it, so a wrong target is noticed at once. */
+async function sentTo(what: string, d: { under?: string; label: Promise<string | undefined> }, sent: Message): Promise<CallToolResult> {
+  // The message is out: a slow name lookup must not make it look like it failed
+  const label = await Promise.race([d.label, sleep(2000)]);
+  return ok(`${what} sent${d.under ? " in the thread" : ""}${label ? ` to ${label}` : ""}. id: ${sent.id}${sent.webUrl ? `\n${sent.webUrl}` : ""}`);
+}
+
+function fail(e: unknown, session: AuthSession): CallToolResult {
+  let text = `Error: ${e instanceof Error ? e.message : String(e)}`;
+  if (e instanceof GraphError && e.status === 403) {
+    const missing = missingTeamsScopes(session.teamsScopes, session.readOnly);
+    text += missing.length
+      ? `\n\nHint: these Graph permissions were not granted at sign-in: ${missing.join(", ")}. Add them to the existing app in the Azure portal, grant admin consent, then call sign_in`
+      : "\n\nHint: the signed-in account can't do this here (not a member, or not the message's author).";
+  } else if (e instanceof GraphError && e.status === 404) {
+    text += "\n\nHint: not found. Check the ID, and pass parentId if the message is a channel reply.";
+  }
+  return { content: [{ type: "text", text }], isError: true };
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Formatting
+// ═════════════════════════════════════════════════════════════════════════════
+
+const when = (iso?: string | null) => (iso ? `${iso.slice(0, 16).replace("T", " ")}Z` : "?");
+const indent = (text: string) => text.replace(/^/gm, "  ");
+const person = (u: GraphUser) =>
+  [u.displayName ?? "(no name)", u.mail ?? u.userPrincipalName, u.jobTitle, u.department, u.officeLocation, `id: ${u.id}`]
+    .filter(Boolean).join(" · ");
+const member = (m: Member) =>
+  [m.displayName ?? "(no name)", m.email, m.roles?.includes("owner") ? "owner" : null, m.userId ? `userId: ${m.userId}` : null]
+    .filter(Boolean).join(" · ");
+
+function fmtChat(c: Chat): string {
+  const names = (c.members ?? []).map((m) => m.displayName).filter(Boolean).join(", ");
+  const last = c.lastMessagePreview;
+  const preview = toMarkdown(last?.body?.content).replace(/\s+/g, " ").slice(0, 100);
+  return [
+    `[${c.chatType}] ${c.topic || names || "(no topic)"}`,
+    c.topic && names ? `  Members: ${names}` : "",
+    last ? `  Last: ${when(last.createdDateTime)}${preview ? ` ${preview}` : ""}` : "",
+    `  chatId: ${c.id}`,
+  ].filter(Boolean).join("\n");
+}
+
+function fmtMessage(m: Message, raw: boolean): string {
+  const from = m.from?.user?.displayName ?? m.from?.application?.displayName ?? "(system)";
+  const flags = [
+    m.importance && m.importance !== "normal" ? m.importance : null,
+    m.lastEditedDateTime ? "edited" : null,
+  ].filter(Boolean);
+  const body = m.deletedDateTime ? "(deleted)" : raw ? (m.body?.content ?? "") : toMarkdown(m.body?.content, m.mentions);
+  const files = (m.attachments ?? [])
+    .filter((a) => a.name || a.contentUrl)
+    .map((a) => `  Attachment: ${a.name ?? a.contentType ?? "file"}${a.contentUrl ? ` ${a.contentUrl}` : ""}`);
+  const tally = new Map<string, number>();
+  for (const r of m.reactions ?? []) tally.set(r.reactionType, (tally.get(r.reactionType) ?? 0) + 1);
+  return [
+    `${when(m.createdDateTime)} ${from}${flags.length ? ` (${flags.join(", ")})` : ""} · id: ${m.id}`,
+    m.subject ? `  Subject: ${m.subject}` : "",
+    body ? indent(body) : "",
+    ...files,
+    tally.size ? `  Reactions: ${[...tally].map(([r, n]) => (n > 1 ? `${r} ${n}` : r)).join(", ")}` : "",
+  ].filter(Boolean).join("\n");
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Outgoing messages
+// ═════════════════════════════════════════════════════════════════════════════
+
+async function loadImage(source: string): Promise<{ bytes: Uint8Array; type: string }> {
+  let bytes: Uint8Array;
+  if (/^https?:\/\//i.test(source)) {
+    const res = await fetch(source);
+    if (!res.ok) throw new Error(`Could not download image ${source}: ${res.status}`);
+    bytes = new Uint8Array(await res.arrayBuffer());
+  } else {
+    bytes = await readFile(source);
+  }
+  const { type } = sniff(bytes);
+  if (!type.startsWith("image/")) throw new Error(`Not a PNG, JPEG, GIF, WebP or BMP image: ${source}`);
+  return { bytes, type };
+}
+
+async function compose(graph: GraphClient, a: Args, text: string): Promise<OutgoingMessage> {
+  const asked = opt<Array<{ mention: string; userId: string }>>(a, "mentions") ?? [];
+  const people: Mention[] = await Promise.all(asked.map(async (m) => {
+    const u = await graph.findPerson(m.userId);
+    return { mention: m.mention, userId: u.id, displayName: u.displayName ?? m.mention };
+  }));
+  const { content, mentions } = toTeamsHtml(text, opt<"markdown" | "text">(a, "format") ?? "markdown", people);
+  const importance = opt<string>(a, "importance");
+  return {
+    body: { contentType: "html", content },
+    ...(mentions.length ? { mentions } : {}),
+    ...(importance ? { importance } : {}),
+  };
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Tools
+// ═════════════════════════════════════════════════════════════════════════════
+
+const link = { type: "string", description: "Teams link to the channel, post, reply or chat. Replaces the IDs" } as const;
+const target = {
+  link,
+  chatId: { type: "string", description: "For a chat" },
+  teamId: { type: "string", description: "For a channel, with channelId" },
+  channelId: { type: "string" },
+} as const;
+const to = { type: "string", description: "Send to this person: email, or exact full name. Uses our 1:1 chat" } as const;
+const parentId = { type: "string", description: "Channel post the reply sits under" } as const;
+const outgoing = {
+  format: { type: "string", enum: ["markdown", "text"], description: "Default markdown" },
+  importance: { type: "string", enum: ["normal", "high", "urgent"] },
+  mentions: {
+    type: "array",
+    description: "People to notify. Each @mention must also appear in message.",
+    items: {
+      type: "object",
+      properties: {
+        mention: { type: "string", description: "Text after the @, e.g. john.doe" },
+        userId: { type: "string", description: "Email, user ID, or exact full name" },
+      },
+      required: ["mention", "userId"],
+    },
+  },
+} as const;
+const raw = { type: "boolean", description: "Return original HTML instead of Markdown" } as const;
+
+const READ_TOOLS: Tool[] = [
+  {
+    name: "teams_list_chats",
+    description: "Microsoft Teams chats (1:1, group, meeting), most recently active first. Filter by person or topic.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Match topic, member name or email" },
+        top: { type: "number", description: "Default 15, max 50" },
+      },
+    },
+  },
+  {
+    name: "teams_list_teams",
+    description: "Microsoft Teams teams I belong to. Not Azure DevOps teams.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "teams_list_channels",
+    description: "Channels in a Microsoft Teams team. Pass teamId or link.",
+    inputSchema: { type: "object", properties: { link, teamId: { type: "string" } } },
+  },
+  {
+    name: "teams_list_members",
+    description: "Members of a Microsoft Teams team or chat. Pass link, teamId or chatId.",
+    inputSchema: { type: "object", properties: { link, teamId: { type: "string" }, chatId: { type: "string" } } },
+  },
+  {
+    name: "teams_get_messages",
+    description: "Read messages in a chat or channel, newest first. A link to a post, or parentId, reads that thread.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...target,
+        parentId,
+        top: { type: "number", description: "Default 20, max 200" },
+        since: { type: "string", description: "ISO date/time, inclusive" },
+        until: { type: "string", description: "ISO date/time, exclusive. Use to page back." },
+        fromUser: { type: "string", description: "Only this sender: email, user ID or exact full name" },
+        raw,
+      },
+    },
+  },
+  {
+    name: "teams_search_messages",
+    description:
+      'Search all my Teams chats and channels. KQL works: from:bob, to:bob, IsMentioned:true, IsRead:false, hasAttachment:true, sent>=2025-01-31, "exact phrase".',
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string" },
+        top: { type: "number", description: "Default 15, max 100" },
+        skip: { type: "number" },
+        ranked: { type: "boolean", description: "Best matches first. Default true" },
+        raw,
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "teams_my_mentions",
+    description: "Recent Teams messages that @mention me.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        hours: { type: "number", description: "Look back this far. Default 24, max 168" },
+        top: { type: "number", description: "Default 25, max 100" },
+        raw,
+      },
+    },
+  },
+  {
+    name: "teams_search_users",
+    description: "Find people in the organization by the start of their name or email.",
+    inputSchema: {
+      type: "object",
+      properties: { query: { type: "string" }, top: { type: "number", description: "Default 10, max 50" } },
+      required: ["query"],
+    },
+  },
+  {
+    name: "teams_get_user",
+    description: "Profile of a person by email, ID or exact full name. Omit user for my own.",
+    inputSchema: { type: "object", properties: { user: { type: "string" } } },
+  },
+  {
+    name: "teams_download_images",
+    description: "View images pasted into a Teams message, shown there as [image ID]. Pass savePath to write them to disk.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...target,
+        parentId,
+        messageId: { type: "string" },
+        contentId: { type: "string", description: "One image. Default all" },
+        savePath: { type: "string", description: "File path. Several images get -1, -2 added" },
+      },
+    },
+  },
+];
