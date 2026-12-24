@@ -1,3 +1,5 @@
+<img src="https://raw.githubusercontent.com/broisnees/azure-devops-mcp/master/assets/logo.png" alt="Azure DevOps MCP server logo" width="96" height="96">
+
 # Azure DevOps MCP Server with Microsoft Teams
 
 [![npm version](https://img.shields.io/npm/v/azure-board-mcp)](https://www.npmjs.com/package/azure-board-mcp) [![npm downloads](https://img.shields.io/npm/dm/azure-board-mcp)](https://www.npmjs.com/package/azure-board-mcp) [![MIT license](https://img.shields.io/npm/l/azure-board-mcp)](https://www.npmjs.com/package/azure-board-mcp)
