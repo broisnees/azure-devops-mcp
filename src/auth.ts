@@ -610,26 +610,53 @@ async function findOrg(headers: Record<string, string>, io: SignInIO): Promise<s
   return typed;
 }
 
-    );
-    if (accountsRes.ok) {
-      const accounts = (await accountsRes.json()) as { value: Array<{ accountName: string }> };
-      org = await pickFromList("Organization", accounts.value.map((a) => a.accountName));
-    } else {
-      const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-      org = (await rl.question("Organization name: ")).trim();
-      rl.close();
+/** Turn on Teams for a fresh sign-in. Never throws: DevOps must keep working without it. */
+async function connectTeams(auth: StoredAuth, io: SignInIO, deviceCode: boolean, upn?: string): Promise<void> {
+  const app = { clientId: auth.clientId!, tenantId: auth.tenantId! };
+  let granted: string[] = [];
+  let reason = "";
+
+  // Usual case: the first sign-in already covered every permission assigned to the app
+  try {
+    if (auth.refreshToken) {
+      const t = await requestToken(app.tenantId, {
+        client_id: app.clientId,
+        grant_type: "refresh_token",
+        refresh_token: auth.refreshToken,
+        scope: `${GRAPH_SCOPE} offline_access`,
+      });
+      granted = parseScopes(t.scope);
+      auth.refreshToken = t.refresh_token ?? auth.refreshToken;
     }
-  } else {
-    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-    org = (await rl.question("Organization name: ")).trim();
-    rl.close();
+  } catch (e) { reason = e instanceof Error ? e.message : String(e); }
+
+  // The account approved this app before Teams permissions were assigned, so ask once more
+  if (!hasTeamsAccess(granted)) {
+    io.log("\nTeams permissions need approval. One more sign-in step…");
+    io.log("(Ctrl+C to skip. Azure DevOps is already set up.)");
+    try {
+      const t = await (deviceCode ? deviceSignIn : browserSignIn)({
+        ...app,
+        scope: GRAPH_SCOPE,
+        extra: { prompt: "consent", ...(upn ? { login_hint: upn } : {}) },
+      }, io);
+      granted = parseScopes(t.scope);
+      auth.refreshToken = t.refresh_token ?? auth.refreshToken;
+    } catch (e) { reason = e instanceof Error ? e.message : String(e); }
   }
 
-  await save({ type: "oauth", org, token: accessToken, expiresAt, displayName });
+  if (!hasTeamsAccess(granted)) {
+    io.log(`\n✗  Teams not connected. Azure DevOps works as usual.`);
+    if (reason) io.log(`   ${reason}`);
+    io.log(`   App ${app.clientId} needs these delegated Microsoft Graph permissions, with admin consent:`);
+    io.log(`   ${missingTeamsScopes(granted, auth.readOnly).join(", ")}`);
+    return;
+  }
 
-  console.log(`\n✓  Saved  —  ${org}`);
-  console.log(`   No project selected yet — the AI will ask you when the MCP starts.`);
-  console.log(`   Stored at ${AUTH_FILE}\n`);
+  auth.teamsScopes = granted;
+  await save(auth);
+  io.log(`✓  Teams connected through the same sign-in`);
+  printMissingScopes(granted, auth.readOnly ?? false, io.log);
 }
 
 // ── Shared helpers ────────────────────────────────────────────────────────────
