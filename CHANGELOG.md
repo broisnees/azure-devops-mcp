@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.4
+
+- README: added a logo.
+
 ## 2.0.3
 
 - Fixed: the browser could end on "This site can't be reached" after a sign-in that worked, when it loaded the redirect twice.

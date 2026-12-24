@@ -1,6 +1,6 @@
 {
   "name": "azure-board-mcp",
-  "version": "2.0.3",
+  "version": "2.0.4",
   "description": "Azure DevOps MCP server with Microsoft Teams. Lets Claude, Cursor, VS Code and other AI agents work with Azure Boards work items, sprints, repos, pull requests, pipelines, Teams chats and channels. One Microsoft sign-in, no PAT needed.",
   "mcpName": "io.github.broisnees/azure-devops-mcp",
   "license": "MIT",
