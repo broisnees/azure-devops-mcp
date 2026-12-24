@@ -1,50 +1,29 @@
 // ─── MCP Tool definitions & handlers ─────────────────────────────────────────
 
-import type { AzureDevOpsClient, WorkItem } from "./client.ts";
+import { createTwoFilesPatch } from "diff";
 import type { Tool, CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { LIST_FIELDS, type AzureDevOpsClient, type BuildTimeline, type PullRequestThread, type WorkItem } from "./client.ts";
+import { markdownToHtml, toMarkdown } from "./teams-format.ts";
+import { ApiError, err, ok, pick, type Args } from "./tool.ts";
 
 // ═════════════════════════════════════════════════════════════════════════════
 // Helpers
 // ═════════════════════════════════════════════════════════════════════════════
 
-const ok = (text: string): CallToolResult => ({ content: [{ type: "text", text }] });
-
-function fail(e: unknown): CallToolResult {
+export function fail(e: unknown): CallToolResult {
   const msg = e instanceof Error ? e.message : String(e);
-  // Make common Azure API errors actionable
   let hint = "";
-  if (msg.includes("401") || msg.includes("203")) hint = "\n\nHint: credentials may be expired — call auth_status to check.";
-  else if (msg.includes("404")) hint = "\n\nHint: resource not found — verify the ID or name exists.";
-  else if (msg.includes("No project selected")) hint = "\n\nHint: call switch_project to pick a project first.";
-  else if (msg.includes("403")) hint = "\n\nHint: permission denied — check PAT scopes with auth_status.";
-  return { content: [{ type: "text", text: `Error: ${msg}${hint}` }], isError: true };
+  if (e instanceof ApiError) {
+    if (e.status === 401) hint = "\n\nHint: the credentials are expired or wrong. Call sign_in to renew them.";
+    if (e.status === 403) hint = "\n\nHint: no permission. auth_status shows what this account can reach.";
+    if (e.status === 404) hint = "\n\nHint: not found in this project. Check the ID, or switch_project if it lives elsewhere.";
+  }
+  return err(`Error: ${msg}${hint}`);
 }
 
-function stripHtml(html: string): string {
-  return html
-    // Convert semantic elements to markdown equivalents
-    .replace(/<strong[^>]*>([\s\S]*?)<\/strong>/gi, "**$1**")
-    .replace(/<b[^>]*>([\s\S]*?)<\/b>/gi, "**$1**")
-    .replace(/<em[^>]*>([\s\S]*?)<\/em>/gi, "_$1_")
-    .replace(/<i[^>]*>([\s\S]*?)<\/i>/gi, "_$1_")
-    .replace(/<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi, "[$2]($1)")
-    .replace(/<li[^>]*>/gi, "\n• ")
-    .replace(/<\/li>/gi, "")
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<p[^>]*>/gi, "\n")
-    .replace(/<\/p>/gi, "\n")
-    .replace(/<h[1-6][^>]*>/gi, "\n### ")
-    .replace(/<\/h[1-6]>/gi, "\n")
-    .replace(/<[^>]+>/g, "")
-    // Decode common HTML entities
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&nbsp;/g, " ")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+/** Rich text field or comment as Markdown. Plain text keeps its line breaks. */
+function stripHtml(value: string): string {
+  return /<\/?[a-z][^>]*>/i.test(value) ? toMarkdown(value) : value.trim();
 }
 
 /** Extract img src URLs from HTML, capped to avoid huge payloads. */
@@ -63,17 +42,15 @@ function extractImageUrls(html: string, max = 8): string[] {
 // Compact one-line summary used in list views
 function fmtWI(wi: WorkItem): string {
   const f = wi.fields;
-  const assigned = (f["System.AssignedTo"] as { displayName?: string } | undefined)?.displayName ?? "—";
-  const sprint = String(f["System.IterationPath"] ?? "").split("\\").pop() ?? "—";
   const pts = f["Microsoft.VSTS.Scheduling.StoryPoints"];
   const pri = f["Microsoft.VSTS.Common.Priority"];
   const meta = [
-    assigned !== "—" ? `@${assigned}` : null,
-    sprint !== "—" ? sprint : null,
+    (f["System.AssignedTo"] as { displayName?: string } | undefined)?.displayName ?? "unassigned",
+    String(f["System.IterationPath"] ?? "").split("\\").pop(),
     pts != null ? `${pts}pts` : null,
     pri != null ? `P${pri}` : null,
   ].filter(Boolean).join(" · ");
-  return `#${wi.id} [${f["System.WorkItemType"]}/${f["System.State"]}] ${f["System.Title"]}${meta ? `  — ${meta}` : ""}`;
+  return `#${wi.id} [${f["System.WorkItemType"]}/${f["System.State"]}] ${f["System.Title"]} (${meta})`;
 }
 
 // Full detail view — used by get_work_item
@@ -87,7 +64,9 @@ const RICH_FIELDS: Record<string, string> = {
 
 function fmtWIFull(
   wi: WorkItem,
-  comments: Array<{ createdBy: { displayName: string }; createdDate: string; text: string }>,
+  comments: Array<{ id: number; createdBy: { displayName: string }; createdDate: string; text: string }>,
+  linked: Map<number, WorkItem>,
+  url: string,
 ): string {
   const f = wi.fields;
   const dn = (key: string) =>
@@ -101,8 +80,8 @@ function fmtWIFull(
     val != null && val !== "" && val !== 0 ? `${label}: ${val}` : "";
 
   const core = [
-    `# #${wi.id} — ${f["System.Title"]}`,
-    ``,
+    `# #${wi.id} ${f["System.Title"]}`,
+    url,
     row("Type",    f["System.WorkItemType"]),
     row("State",   f["System.State"]),
     row("Priority", f["Microsoft.VSTS.Common.Priority"]),
@@ -153,24 +132,22 @@ function fmtWIFull(
   const fmtArtifact = (r: Rel) => {
     const name = String(r.attributes["name"] ?? "");
     const comment = String(r.attributes["comment"] ?? "");
-    // Extract human-readable ID from vstfs URL
-    const parts = r.url.replace("vstfs:///", "").split("/");
-    const id = parts.at(-1) ?? r.url;
+    // vstfs:///Git/PullRequestId/{project}%2F{repo}%2F{id}: only the last part means anything here
+    const id = decodeURIComponent(r.url).split("/").pop();
     return `  • ${name}  id:${id}${comment ? `  "${comment}"` : ""}`;
   };
 
-  const relLines: string[] = [];
-  if (parents.length) relLines.push(`Parent:   ${parents.map((r) => `#${wiIdFromUrl(r.url)}`).join(", ")}`);
-  if (children.length) relLines.push(`Children: ${children.map((r) => `#${wiIdFromUrl(r.url)}`).join(", ")}`);
-  if (related.length) relLines.push(`Related:  ${related.map((r) => `#${wiIdFromUrl(r.url)}`).join(", ")}`);
-  if (deps.length) {
-    relLines.push(
-      ...deps.map(
-        (r) =>
-          `${r.rel === "System.LinkTypes.Dependency-Forward" ? "Successor" : "Predecessor"}: #${wiIdFromUrl(r.url)}`,
-      ),
-    );
-  }
+  const line = (label: string, r: Rel) => {
+    const id = Number(wiIdFromUrl(r.url));
+    const item = linked.get(id);
+    return `${label}: ${item ? fmtWI(item) : `#${id}`}`;
+  };
+  const relLines = [
+    ...parents.map((r) => line("Parent", r)),
+    ...children.map((r) => line("Child", r)),
+    ...related.map((r) => line("Related", r)),
+    ...deps.map((r) => line(r.rel.endsWith("Forward") ? "Successor" : "Predecessor", r)),
+  ];
 
   const prSection = prs.length
     ? `Pull Requests (${prs.length}):\n${prs.map(fmtArtifact).join("\n")}`
@@ -189,7 +166,7 @@ function fmtWIFull(
     comments.length === 0
       ? "No comments."
       : comments
-          .map((c) => `[${c.createdDate.slice(0, 10)}] ${c.createdBy.displayName}\n${stripHtml(c.text)}`)
+          .map((c) => `[${c.createdDate.slice(0, 16).replace("T", " ")}] ${c.createdBy.displayName} (comment ${c.id})\n${stripHtml(c.text)}`)
           .join("\n\n");
 
   return [
@@ -228,13 +205,14 @@ function fmtPage(
   const start = skip + 1;
   const end = skip + items.length;
   const totalLabel = capped ? `${total}+` : `${total}`;
-  const header = `Showing ${start}–${end} of ${totalLabel}`;
-  const body = items.map(fmtWI).join("\n\n───\n\n");
+  if (items.length === 0) return `Nothing at skip: ${skip}. There are ${totalLabel} results.`;
+  const header = `Showing ${start}-${end} of ${totalLabel}`;
+  const body = items.map(fmtWI).join("\n");
   const more =
     end < total
-      ? `\n\n— ${capped ? "more" : `${total - end} more`} available. Call again with skip: ${end} for the next page.`
+      ? `\n\nMore available. Call again with skip: ${end}`
       : "";
-  return `${header}:\n\n${body}${more}`;
+  return `${header}:\n${body}${more}`;
 }
 
 /**
@@ -243,10 +221,10 @@ function fmtPage(
  * PRs). A full page implies more may exist; a short page is the end.
  */
 function fmtOffsetPage(body: string, count: number, skip: number, top: number): string {
-  const header = `Showing ${skip + 1}–${skip + count}`;
+  const header = `Showing ${skip + 1}-${skip + count}`;
   const more =
-    count >= top ? `\n\n— more may be available. Call again with skip: ${skip + count}.` : "";
-  return `${header}:\n\n${body}${more}`;
+    count >= top ? `\n\nMore may be available. Call again with skip: ${skip + count}` : "";
+  return `${header}:\n${body}${more}`;
 }
 
 const voteLabel = (vote: number) =>
@@ -267,9 +245,6 @@ const opt = <T>(a: Record<string, unknown>, k: string): T | undefined =>
 // Tools
 // ═════════════════════════════════════════════════════════════════════════════
 
-const WI_STATES = ["New", "Active", "Resolved", "Closed", "Done", "In Progress", "Removed"];
-const WI_TYPES = ["Task", "Bug", "User Story", "Epic", "Feature", "Issue", "Test Case", "Test Plan"];
-const PR_STATUSES = ["active", "completed", "abandoned", "all"];
 const PR_VOTES: Record<string, number> = {
   approve: 10,
   approve_with_suggestions: 5,
@@ -277,6 +252,15 @@ const PR_VOTES: Record<string, number> = {
   wait_for_author: -5,
   reject: -10,
 };
+// "target is the source's ..."
+const LINKS: Record<string, string> = {
+  parent: "System.LinkTypes.Hierarchy-Reverse",
+  child: "System.LinkTypes.Hierarchy-Forward",
+  related: "System.LinkTypes.Related",
+  successor: "System.LinkTypes.Dependency-Forward",
+  predecessor: "System.LinkTypes.Dependency-Reverse",
+};
+
 const THREAD_STATUSES = ["active", "fixed", "wontFix", "closed", "byDesign", "pending"];
 const MERGE_STRATEGIES = ["squash", "noFastForward", "rebase", "rebaseMerge"];
 const BUILD_STATUSES = ["all", "inProgress", "completed", "notStarted"];
