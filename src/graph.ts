@@ -315,4 +315,167 @@ export class GraphClient {
     await this.send("POST", `/chats/${enc(chatId)}/members`, memberBody(userId));
     this.cache.invalidate("label");
   }
+
+  // ── Messages ───────────────────────────────────────────────────────────────
+
+  async listMessages(
+    where: Conversation,
+    opts: { limit: number; since?: Date; until?: Date; fromUserId?: string; parentId?: string },
+  ): Promise<{ items: Message[]; more: boolean }> {
+    const { limit, since, until, fromUserId, parentId } = opts;
+    const time = (m: Message) => Date.parse(m.createdDateTime ?? "") || 0;
+    const keep = (m: Message) =>
+      (!since || time(m) >= since.getTime()) &&
+      (!until || time(m) < until.getTime()) &&
+      (!fromUserId || m.from?.user?.id === fromUserId);
+
+    const narrowed = since || until || fromUserId;
+    const q = [`$top=${narrowed ? PAGE : Math.min(limit, PAGE)}`];
+    let path = conversationPath(where);
+    const isChat = "chatId" in where;
+    if (isChat) {
+      // Chats can be ordered, and filtered by an upper bound on that same field.
+      // Channels accept only $top, so everything else happens here.
+      q.push(`$orderby=${enc("createdDateTime desc")}`);
+      if (until) q.push(`$filter=${enc(`createdDateTime lt ${until.toISOString()}`)}`);
+    } else if (parentId) {
+      path += `/${enc(parentId)}/replies`;
+    }
+
+    let pastSince = false;
+    const { items, more } = await this.pages<Message>(`${path}?${q.join("&")}`, (all) => {
+      const last = all.at(-1);
+      pastSince = Boolean(isChat && since && last && time(last) < since.getTime());
+      return pastSince || all.filter(keep).length >= limit;
+    });
+    const kept = items.filter(keep).sort((a, b) => time(b) - time(a));
+    return { items: kept.slice(0, limit), more: kept.length > limit || (more && !pastSince) };
+  }
+
+  getMessage(where: Conversation, id: string, parentId?: string): Promise<Message> {
+    return this.get<Message>(messagePath(where, id, parentId));
+  }
+
+  async sendMessage(where: Conversation, message: OutgoingMessage, parentId?: string): Promise<Message> {
+    const path = conversationPath(where) + (parentId ? `/${enc(parentId)}/replies` : "");
+    return (await this.send<Message>("POST", path, message))!;
+  }
+
+  async updateMessage(where: Conversation, id: string, message: OutgoingMessage, parentId?: string): Promise<void> {
+    await this.send("PATCH", messagePath(where, id, parentId), message);
+  }
+
+  async deleteMessage(where: Conversation, id: string, parentId?: string): Promise<void> {
+    // Chats only expose softDelete under the user
+    const prefix = "chatId" in where ? `/users/${enc((await this.getMe()).id)}` : "";
+    await this.send("POST", `${prefix}${messagePath(where, id, parentId)}/softDelete`, {});
+  }
+
+  async react(where: Conversation, id: string, reaction: string, remove: boolean, parentId?: string): Promise<void> {
+    await this.send("POST", `${messagePath(where, id, parentId)}/${remove ? "unsetReaction" : "setReaction"}`, {
+      reactionType: reaction,
+    });
+  }
+
+  async downloadHosted(where: Conversation, id: string, contentId: string, parentId?: string): Promise<Buffer> {
+    const res = await this.request("GET", `${messagePath(where, id, parentId)}/hostedContents/${enc(contentId)}/$value`);
+    return Buffer.from(await res.arrayBuffer());
+  }
+
+  async search(query: string, from: number, size: number, ranked: boolean) {
+    const res = await this.send<{
+      value: Array<{ hitsContainers?: Array<{ hits?: SearchHit[]; total?: number; moreResultsAvailable?: boolean }> }>;
+    }>("POST", "/search/query", {
+      requests: [{ entityTypes: ["chatMessage"], query: { queryString: query }, from, size, enableTopResults: ranked }],
+    });
+    const c = res?.value[0]?.hitsContainers?.[0];
+    return { hits: c?.hits ?? [], total: c?.total ?? 0, more: c?.moreResultsAvailable ?? false };
+  }
+
+  // ── Files ──────────────────────────────────────────────────────────────────
+
+  /** Upload where Teams itself would: the channel's SharePoint folder, or my OneDrive for chats. */
+  async uploadFile(where: Conversation, filePath: string, customName?: string) {
+    const bytes = new Uint8Array(await readFile(filePath));
+    if (bytes.length === 0) throw new Error(`${filePath} is empty`);
+    const name = customName ?? basename(filePath);
+
+    let folder: string;
+    let driveId: string;
+    if ("chatId" in where) {
+      driveId = (await this.get<{ id: string }>("/me/drive")).id;
+      folder = `/drives/${enc(driveId)}/root:/${enc("Microsoft Teams Chat Files")}/${enc(name)}:`;
+    } else {
+      const f = await this.get<{ id: string; parentReference?: { driveId?: string } }>(
+        `/teams/${enc(where.teamId)}/channels/${enc(where.channelId)}/filesFolder`,
+      );
+      if (!f.parentReference?.driveId) throw new Error("Could not find the channel's SharePoint folder");
+      driveId = f.parentReference.driveId;
+      folder = `/drives/${enc(driveId)}/items/${enc(f.id)}:/${enc(name)}:`;
+    }
+
+    const item = await this.upload(folder, bytes);
+    let url = item.webUrl;
+    if ("chatId" in where) url = (await this.shareLink(driveId, item.id)) ?? url;
+
+    return {
+      size: bytes.length,
+      attachment: {
+        // Teams identifies the attachment by the GUID inside the eTag: "{GUID},version"
+        id: item.eTag.match(/\{([^}]+)\}/)?.[1] ?? item.eTag.replace(/["{}]/g, "").split(",")[0]!,
+        contentType: "reference",
+        contentUrl: url,
+        name: item.name ?? name,
+      },
+    };
+  }
+
+  private async upload(folder: string, bytes: Uint8Array<ArrayBuffer>): Promise<DriveItem> {
+    // "rename" everywhere: a second report.pdf must not overwrite the one already shared
+    const conflict = "@microsoft.graph.conflictBehavior";
+    if (bytes.length <= 4 * 1024 * 1024) {
+      const res = await this.request("PUT", `${folder}/content?${conflict}=rename`, { bytes });
+      return (await res.json()) as DriveItem;
+    }
+
+    const session = await this.send<{ uploadUrl: string }>("POST", `${folder}/createUploadSession`, {
+      item: { [conflict]: "rename" },
+    });
+    const chunk = 320 * 1024 * 10; // Graph wants multiples of 320 KiB
+    for (let start = 0; start < bytes.length; start += chunk) {
+      const end = Math.min(start + chunk, bytes.length);
+      // uploadUrl is pre-authenticated and on another host, so no token goes with it
+      const res = await http(session!.uploadUrl, {
+        method: "PUT",
+        headers: { "Content-Range": `bytes ${start}-${end - 1}/${bytes.length}` },
+        body: bytes.slice(start, end),
+      }, false, UPLOAD_TIMEOUT_MS);
+      if (!res.ok) throw new Error(`Upload failed at byte ${start} (${res.status}): ${(await res.text()).slice(0, 200)}`);
+      if (end === bytes.length) return (await res.json()) as DriveItem;
+      await res.text();
+    }
+    throw new Error("Upload did not finish");
+  }
+
+  /** The plain webUrl gives people in the chat "permission denied", so they need a link. */
+  private async shareLink(driveId: string, itemId: string): Promise<string | undefined> {
+    for (const scope of ["organization", "users"]) {
+      try {
+        const r = await this.send<{ link?: { webUrl?: string } }>(
+          "POST", `/drives/${enc(driveId)}/items/${enc(itemId)}/createLink`, { type: "view", scope },
+        );
+        if (r?.link?.webUrl) return r.link.webUrl;
+      } catch { /* tenant policy blocks this scope, try the next */ }
+    }
+    return undefined;
+  }
 }
+
+interface DriveItem { id: string; name?: string; webUrl: string; eTag: string }
+
+// Graph wants "owner" for every member of 1:1 and group chats on delegated auth
+const memberBody = (userId: string) => ({
+  "@odata.type": "#microsoft.graph.aadUserConversationMember",
+  roles: ["owner"],
+  "user@odata.bind": `${GRAPH}/users('${odata(userId)}')`,
+});
