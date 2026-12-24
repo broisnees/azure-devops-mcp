@@ -520,8 +520,131 @@ function fmtThread(t: PullRequestThread): string {
   return `Thread ${t.id} [${t.status ?? "no status"}] ${c?.filePath ? `${c.filePath}${line ? `:${line}` : ""}` : "general"}\n${comments.join("\n")}`;
 }
 
-  name: string,
-  args: Record<string, unknown>,
+const LOCKFILE = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|poetry\.lock|uv\.lock|Pipfile\.lock|Cargo\.lock|composer\.lock|Gemfile\.lock|go\.sum|packages\.lock\.json)$/i;
+const MAX_DIFF = 60_000; // characters, about what one tool result can hold
+
+async function prDiff(client: AzureDevOpsClient, id: number, filter?: string): Promise<string> {
+  const repoId = await client.repoOfPullRequest(id);
+  const { files, base, head } = await client.listPullRequestChanges(repoId, id);
+  const matching = files.filter((f) => !filter || f.item.path.toLowerCase().includes(filter.toLowerCase()));
+  // Nobody reviews a lockfile, and one can use up the whole budget
+  const lock = filter ? [] : matching.filter((f) => LOCKFILE.test(f.item.path));
+  const wanted = matching.filter((f) => !lock.includes(f));
+  if (!matching.length) return filter ? `No changed file matches "${filter}". Changed: ${files.map((f) => f.item.path).join(", ")}` : "No changed files.";
+
+  const out: string[] = [];
+  const left: string[] = lock.map((f) => `${f.item.path} (lockfile)`);
+  let size = 0;
+  for (let i = 0; i < wanted.length; i += 8) {
+    if (size >= MAX_DIFF) { left.push(...wanted.slice(i).map((f) => f.item.path)); break; }
+    const patches = await Promise.all(wanted.slice(i, i + 8).map(async (f) => {
+      const path = f.item.path;
+      const before = f.originalPath ?? path;
+      const added = /\badd\b/.test(f.changeType);
+      const deleted = /\bdelete\b/.test(f.changeType);
+      let a: string | null, b: string | null;
+      try {
+        [a, b] = await Promise.all([
+          added ? "" : client.getFileContent(repoId, before, base),
+          deleted ? "" : client.getFileContent(repoId, path, head),
+        ]);
+      } catch (e) { // a submodule, for one. The other files are still worth showing
+        return { path, patch: `--- ${path}: ${f.changeType}, could not be read: ${e instanceof Error ? e.message : e}` };
+      }
+      if (a === null || b === null) return { path, patch: `--- ${path}: binary file, ${f.changeType}` };
+      if (a === b) return { path, patch: `--- ${path}: ${f.changeType}${f.originalPath ? ` from ${f.originalPath}` : ""}, same content` };
+      const patch = createTwoFilesPatch(added ? "/dev/null" : before, deleted ? "/dev/null" : path, a, b, "", "", { context: 3, timeout: 1500 });
+      return { path, patch: patch ? patch.replace(/^=+\n/, "").trimEnd() : `--- ${path}: too different to diff. Read it with get_file, branch: ${head}` };
+    }));
+    for (const { path, patch } of patches) {
+      if (out.length && size + patch.length > MAX_DIFF) { left.push(path); continue; }
+      const cut = patch.length > MAX_DIFF;
+      out.push(cut ? `${patch.slice(0, MAX_DIFF)}\n... (cut. Read the rest with get_file, branch: ${head})` : patch);
+      size += patch.length;
+    }
+  }
+  return out.join("\n\n") + (left.length ? `\n\nNot shown. Call again with path for:\n${left.map((p) => `  ${p}`).join("\n")}` : "");
+}
+
+type Step = BuildTimeline["records"][number];
+const mark = (r: { state?: string; status?: string; result: string | null }) =>
+  r.result === "succeeded" ? "✅"
+  : r.result === "failed" ? "❌"
+  : r.result === "canceled" || r.result === "skipped" ? "⏹"
+  : r.result ? "⚠️"
+  : (r.state ?? r.status) === "inProgress" ? "🔄"
+  : "○";
+
+/** Steps nested the way they ran. Checkpoints and phases carry nothing useful. */
+function fmtSteps(records: Step[]): string {
+  const shown = new Set(["Stage", "Job", "Task"]);
+  const byId = new Map(records.map((r) => [r.id, r]));
+  const kids = new Map<string, Step[]>();
+  for (const r of records.filter((x) => shown.has(x.type))) {
+    let up = r.parentId ? byId.get(r.parentId) : undefined;
+    while (up && !shown.has(up.type)) up = up.parentId ? byId.get(up.parentId) : undefined;
+    const key = up?.id ?? "";
+    kids.set(key, [...(kids.get(key) ?? []), r]);
+  }
+  const walk = (id: string, depth: number): string[] =>
+    (kids.get(id) ?? [])
+      .sort((a, b) => (a.startTime ?? "~").localeCompare(b.startTime ?? "~"))
+      .flatMap((r) => {
+        const secs = r.startTime && r.finishTime ? Math.round((Date.parse(r.finishTime) - Date.parse(r.startTime)) / 1000) : null;
+        const info = [secs != null ? `${secs}s` : null, r.warningCount ? `${r.warningCount} warnings` : null, r.log ? `log ${r.log.id}` : null];
+        return [`${"  ".repeat(depth)}${mark(r)} ${r.name} (${info.filter(Boolean).join(", ") || r.state})`, ...walk(r.id, depth + 1)];
+      });
+  return walk("", 0).join("\n");
+}
+
+async function getBuild(client: AzureDevOpsClient, a: Args): Promise<CallToolResult> {
+  let id = opt<number>(a, "id");
+  if (id === undefined) {
+    const name = opt<string>(a, "pipeline");
+    const [last] = await client.listBuilds({
+      pipelineId: name ? await client.resolvePipeline(name) : undefined, result: "failed", top: 1,
+    });
+    if (!last) return ok("No failed builds.");
+    id = last.id;
+  }
+  const tail = opt<number>(a, "tail") ?? 200;
+  // Logs can run to many megabytes, so ask for the end only
+  const lengths = tail > 0 ? client.getBuildLogLengths(id).catch(() => new Map<number, number>()) : new Map<number, number>();
+  const log = async (logId: number) => {
+    const total = (await lengths).get(logId) ?? 0;
+    const from = tail > 0 ? Math.max(1, total - tail + 1) : 1;
+    // Every line starts with a timestamp nobody reads
+    const lines = (await client.getBuildLogContent(id, logId, from)).replace(/^\uFEFF?\d{4}-\d\d-\d\dT[\d:.]+Z ?/gm, "").trimEnd().split(/\r?\n/);
+    const all = from - 1 + lines.length;
+    return tail > 0 && all > tail ? `(last ${tail} of ${all} lines, tail: 0 for all)\n${lines.slice(-tail).join("\n")}` : lines.join("\n");
+  };
+  const logId = opt<number>(a, "logId");
+  if (logId !== undefined) return ok(await log(logId));
+
+  const [build, timeline] = await Promise.all([client.getBuild(id), client.getBuildTimeline(id)]);
+  const records = timeline?.records ?? [];
+  const logged = records.filter((r) => r.log);
+  const step = opt<string>(a, "step")?.toLowerCase();
+  let chosen = step
+    ? logged.filter((r) => r.name.toLowerCase().includes(step))
+    : logged.filter((r) => r.result === "failed" && r.type === "Task");
+  if (step && !chosen.length) throw new Error(`No step matches "${step}". Steps: ${logged.map((r) => r.name).join(", ") || "none yet"}`);
+  // A job can fail with no failed task: a timeout, or a lost agent
+  if (!step && !chosen.length) chosen = logged.filter((r) => r.result === "failed");
+
+  const errors = records.flatMap((r) => (r.issues ?? []).filter((i) => i.type === "error").map((i) => `  ${r.name}: ${i.message}`));
+  const header = [
+    `${mark(build)} Build ${build.id} (${build.buildNumber}) ${build.result ?? build.status}`,
+    `${build.definition.name} · ${br(build.sourceBranch)} @ ${build.sourceVersion?.slice(0, 8)} · ${build.requestedFor?.displayName} · ${minute(build.startTime ?? build.queueTime)}`,
+    build._links.web.href,
+    step ? "" : `\n${fmtSteps(records) || "No steps yet."}`,
+    errors.length && !step ? `\n## Errors\n${[...new Set(errors)].join("\n")}` : "",
+  ].filter(Boolean).join("\n");
+  const logs = await Promise.all(chosen.slice(0, 10).map(async (r) => `\n## Log: ${r.name} (log ${r.log!.id})\n${await log(r.log!.id)}`));
+  const skipped = chosen.length > 10 ? `\n\n${chosen.length - 10} more matching logs. Pass step or logId.` : "";
+  return ok([header, ...logs].join("\n") + skipped);
+}
+
 ): Promise<CallToolResult> {
   try {
     switch (name) {
