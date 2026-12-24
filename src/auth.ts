@@ -661,27 +661,6 @@ async function connectTeams(auth: StoredAuth, io: SignInIO, deviceCode: boolean,
 
 // ── Shared helpers ────────────────────────────────────────────────────────────
 
-/** Fetch the project list for an org and let the user pick one. */
-async function pickProject(org: string, headers: Record<string, string>): Promise<string> {
-  process.stdout.write(`Fetching projects for "${org}"… `);
-  const res = await fetch(
-    `https://dev.azure.com/${org}/_apis/projects?$top=200&api-version=7.1`,
-    { headers },
-  );
-  if (!res.ok) {
-    process.stdout.write("failed.\n");
-    console.error(`Could not list projects: HTTP ${res.status}`);
-    // Fall back to manual entry
-    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-    const proj = (await rl.question("Project name: ")).trim();
-    rl.close();
-    return proj;
-  }
-  const data = (await res.json()) as { value: Array<{ name: string }> };
-  process.stdout.write("ok.\n");
-  return pickFromList("Project", data.value.map((p) => p.name));
-}
-
 /** Print a numbered list and return the chosen item. Auto-selects if only one. */
 async function pickFromList(label: string, items: string[]): Promise<string> {
   if (items.length === 0) {
@@ -720,111 +699,115 @@ function findFreePort(): Promise<number> {
   });
 }
 
-/** Spin up a one-shot HTTP server, wait for the OAuth callback, return the auth code.
- *  Falls back to manual URL paste after 20 s — handles corporate proxies that block
- *  browser→localhost redirects. */
-function waitForAuthCode(port: number, expectedState: string): Promise<string> {
+/** Spin up a one-shot HTTP server, open the browser, wait for the OAuth callback, return the
+ *  auth code. In a terminal it also accepts the redirect URL pasted by hand, for when the
+ *  browser is on another machine or a proxy blocks localhost. */
+function waitForAuthCode(port: number, expectedState: string, authUrl: string, io: SignInIO): Promise<string> {
   return new Promise((resolve, reject) => {
     let settled = false;
+    let rl: readline.Interface | undefined; // closed on settle so later prompts own stdin
 
-    const done = (code: string) => {
+    const settle = (finish: () => void) => {
       if (settled) return;
       settled = true;
       clearTimeout(hintTimer);
       clearTimeout(hardTimeout);
-      srv.close(() => {});
-      resolve(code);
+      rl?.close();
+      srv.close();
+      finish();
     };
+    const done = (code: string) => settle(() => resolve(code));
+    const fail = (e: Error) => settle(() => reject(e));
 
-    const fail = (err: Error) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(hintTimer);
-      clearTimeout(hardTimeout);
-      srv.close(() => {});
-      reject(err);
+    /** Read the OAuth answer from the redirect, however it reached us. */
+    const receive = (url: URL): string | undefined => {
+      const q = url.searchParams;
+      if (q.get("state") !== expectedState) return "This link belongs to a different sign-in attempt.";
+      if (q.get("error")) {
+        fail(new AuthError(`${q.get("error")}: ${q.get("error_description") ?? ""}`));
+        return "Sign-in failed. The terminal has the details.";
+      }
+      if (!q.get("code")) return "This link has no sign-in code in it.";
+      done(q.get("code")!);
+      return undefined;
     };
-
-    const htmlPage = (msg: string, ok: boolean) =>
-      `<html><head><title>Azure DevOps MCP</title></head><body style="font-family:sans-serif;padding:40px">` +
-      `<h2 style="color:${ok ? "#107c10" : "#a80000"}">${msg}</h2>` +
-      `<p>You can close this tab and return to the terminal.</p></body></html>`;
 
     const srv = createServer((req, res) => {
       const url = new URL(req.url ?? "/", `http://localhost:${port}`);
-      const code = url.searchParams.get("code");
-      const state = url.searchParams.get("state");
-      const error = url.searchParams.get("error");
-
-      if (code && state === expectedState) {
-        res.writeHead(200, { "Content-Type": "text/html" });
-        res.end(htmlPage("Authentication successful! You can close this tab.", true));
-        done(code);
-      } else if (error) {
-        res.writeHead(400, { "Content-Type": "text/html" });
-        res.end(htmlPage(`Authentication failed: ${error}`, false));
-        fail(new Error(`Auth error from Azure: ${error}`));
-      } else {
-        res.writeHead(400, { "Content-Type": "text/html" });
-        res.end(htmlPage("Unexpected request.", false));
+      // The browser is launched with this short link. Passing the real URL through a shell or
+      // launcher is fragile: Windows cut it at the first "&" and Microsoft never got the scope.
+      if (url.pathname === "/start") {
+        res.writeHead(302, { Location: authUrl, Connection: "close" }).end();
+        return;
       }
-    });
-    srv.listen(port, "127.0.0.1");
-    srv.on("error", fail);
-
-    // After 20 s with no redirect (e.g. corporate proxy blocks localhost),
-    // prompt the user to paste the redirect URL from the browser's address bar.
-    const hintTimer = setTimeout(async () => {
-      if (settled) return;
-      process.stderr.write(
-        "\n──────────────────────────────────────────────────────────\n" +
-        "Browser didn't redirect automatically?\n" +
-        "  1. Look at your browser's address bar — it may show a URL\n" +
-        "     starting with  http://localhost:" + port + "/?code=...\n" +
-        "  2. Copy that full URL and paste it below.\n" +
-        "  3. Still signing in? Just wait — this prompt stays open.\n" +
-        "──────────────────────────────────────────────────────────\n\n",
+      if (url.pathname !== "/") {
+        res.writeHead(404, { Connection: "close" }).end();
+        return;
+      }
+      const problem = receive(url);
+      res.writeHead(problem ? 400 : 200, { "Content-Type": "text/html; charset=utf-8", Connection: "close" });
+      res.end(
+        `<title>Azure DevOps + Teams MCP</title><body style="font-family:sans-serif;padding:40px">` +
+        `<h2>${problem ?? "Signed in"}</h2><p>You can close this tab.</p>`,
       );
+    });
+    srv.on("error", fail);
+    srv.listen(port, "127.0.0.1", async () => {
+      if (await openBrowser(`http://localhost:${port}/start`)) return;
+      if (settled) return;
+      io.log("Could not open a browser here. Open the link above yourself.");
+      io.log(io.interactive
+        ? "On a server or container, press Ctrl+C and run: npx azure-board-mcp authenticate --device-code"
+        : "If this machine has no browser, call sign_in with deviceCode: true.");
+      void askForPaste();
+    });
 
-      const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-      try {
-        const pasted = (await rl.question("Paste redirect URL (or wait for auto-redirect): ")).trim();
-        rl.close();
-        if (settled || !pasted) return; // user pressed Enter with nothing — keep waiting
-
-        let parsed: URL;
-        try { parsed = new URL(pasted); }
-        catch { return fail(new Error("Invalid URL pasted — could not parse.")); }
-
-        const code = parsed.searchParams.get("code");
-        const state = parsed.searchParams.get("state");
-        const error = parsed.searchParams.get("error");
-
-        if (error) return fail(new Error(`Auth error in redirect: ${error}`));
-        if (!code) return fail(new Error("No 'code' found in the pasted URL. Make sure you copied the full browser address."));
-        if (state !== expectedState) return fail(new Error("State mismatch in pasted URL — try authenticating again."));
-        done(code);
-      } catch (e) {
-        rl.close();
-        if (!settled) fail(e instanceof Error ? e : new Error(String(e)));
+    const askForPaste = async () => {
+      if (settled || rl || !io.interactive) return;
+      rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+      console.log(
+        "\nIf the browser ends on a page that won't load, copy its full address\n" +
+        `(http://localhost:${port}/?code=...) and paste it here. Otherwise just wait.\n`,
+      );
+      while (!settled) {
+        const pasted = (await rl.question("Redirect URL: ").catch(() => "")).trim();
+        if (settled || !pasted) return;
+        let problem: string | undefined;
+        try { problem = receive(new URL(pasted)); } catch { problem = "That is not a URL."; }
+        if (problem) console.log(problem);
       }
-    }, 20_000);
+    };
 
-    // Hard 5-minute total timeout
-    const hardTimeout = setTimeout(() => {
-      fail(new Error("OAuth timeout: no response after 5 minutes. Try again."));
-    }, 5 * 60_000);
+    const hintTimer = setTimeout(askForPaste, 20_000);
+    const hardTimeout = setTimeout(() => fail(new Error("No sign-in after 5 minutes. Try again.")), 5 * 60_000);
   });
 }
 
-/** Open a URL in the system browser (macOS / Windows / Linux). */
-function openBrowser(url: string): void {
-  const cmd =
-    process.platform === "darwin" ? "open" :
-    process.platform === "win32" ? "cmd" :
-    "xdg-open";
-  const args = process.platform === "win32" ? ["/c", "start", url] : [url];
-  spawn(cmd, args, { detached: true, stdio: "ignore" }).unref();
+/** Commands that open a URL here, best first. */
+function browserCommands(url: string): Array<[string, string[]]> {
+  const windows: string[] = ["url.dll,FileProtocolHandler", url];
+  if (process.platform === "darwin") return [["open", [url]]];
+  if (process.platform === "win32") return [["rundll32", windows]];
+  const wsl = /microsoft/i.test(release());
+  return [
+    ...(wsl ? [["wslview", [url]], ["rundll32.exe", windows]] as Array<[string, string[]]> : []),
+    ["xdg-open", [url]],
+  ];
+}
+
+/** Open a URL in the system browser. Resolves false, and never throws, when nothing can. */
+export async function openBrowser(url: string, commands = browserCommands(url)): Promise<boolean> {
+  for (const [cmd, args] of commands) {
+    const opened = await new Promise<boolean>((resolve) => {
+      const child = spawn(cmd, args, { detached: true, stdio: "ignore" });
+      child.on("error", () => resolve(false)); // not installed
+      child.on("exit", (code) => resolve(code === 0));
+      setTimeout(() => resolve(true), 3000).unref(); // still running: it is the browser itself
+      child.unref();
+    });
+    if (opened) return true;
+  }
+  return false;
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
