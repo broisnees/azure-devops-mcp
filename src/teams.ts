@@ -317,3 +317,119 @@ const READ_TOOLS: Tool[] = [
     },
   },
 ];
+
+const WRITE_TOOLS: Tool[] = [
+  {
+    name: "teams_send_message",
+    description: "Send a Teams message to a person (to), or a chat or channel (link or IDs). A link to a post, or parentId, replies in that thread. The result says who got it.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        to,
+        ...target,
+        parentId,
+        message: { type: "string" },
+        ...outgoing,
+        images: { type: "array", items: { type: "string" }, description: "Local paths or URLs shown inline" },
+      },
+      required: ["message"],
+    },
+  },
+  {
+    name: "teams_send_file",
+    description: "Upload a local file and post it to a person, chat, channel or thread, with an optional message.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        to,
+        ...target,
+        parentId,
+        filePath: { type: "string" },
+        fileName: { type: "string", description: "Name to show. Default the file's own" },
+        message: { type: "string" },
+        ...outgoing,
+      },
+      required: ["filePath"],
+    },
+  },
+  {
+    name: "teams_update_message",
+    description: "Edit a Teams message I sent. Replaces the whole text.",
+    inputSchema: {
+      type: "object",
+      properties: { ...target, parentId, messageId: { type: "string" }, message: { type: "string" }, ...outgoing },
+      required: ["message"],
+    },
+  },
+  {
+    name: "teams_delete_message",
+    description: "Delete a Teams message I sent.",
+    inputSchema: {
+      type: "object",
+      properties: { ...target, parentId, messageId: { type: "string" } },
+    },
+  },
+  {
+    name: "teams_react",
+    description: "Add or remove my reaction on a Teams message.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...target,
+        parentId,
+        messageId: { type: "string" },
+        reaction: { type: "string", description: "Emoji such as 👍, or like, heart, laugh, surprised, sad, angry" },
+        remove: { type: "boolean" },
+      },
+      required: ["reaction"],
+    },
+  },
+  {
+    name: "teams_create_chat",
+    description: "Open a Teams chat. One person returns the existing 1:1 chat if there is one, several start a group.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        users: { type: "array", items: { type: "string" }, description: "Emails, user IDs, or exact full names, without me" },
+        topic: { type: "string", description: "Group chats only" },
+      },
+      required: ["users"],
+    },
+  },
+  {
+    name: "teams_add_chat_members",
+    description: "Add people to a Teams group chat.",
+    inputSchema: {
+      type: "object",
+      properties: { chatId: { type: "string" }, users: { type: "array", items: { type: "string" } } },
+      required: ["chatId", "users"],
+    },
+  },
+];
+
+export const ALL_TEAMS_TOOLS = [...READ_TOOLS, ...WRITE_TOOLS];
+const WRITE_NAMES = new Set(WRITE_TOOLS.map((t) => t.name));
+
+/** Nothing without a Teams sign-in, so PAT users don't carry tools that can't work. */
+export function teamsTools(session: AuthSession): Tool[] {
+  if (!session.teamsEnabled) return [];
+  return session.readOnly ? READ_TOOLS : [...READ_TOOLS, ...WRITE_TOOLS];
+}
+
+/** Teams section for auth_status. */
+export async function teamsStatus(graph: GraphClient): Promise<string> {
+  const { session } = graph;
+  if (!session.teamsEnabled) {
+    return "Teams: off. Call sign_in to turn it on. A PAT can't reach Teams.";
+  }
+  try {
+    const me = await graph.getMe();
+    const missing = missingTeamsScopes(session.teamsScopes, session.readOnly);
+    return [
+      `Teams: connected as ${me.displayName ?? me.userPrincipalName ?? me.id}${session.readOnly ? " (read-only)" : ""}`,
+      missing.length ? `  Not granted: ${missing.join(", ")}` : "",
+    ].filter(Boolean).join("\n");
+  } catch (e) {
+    return `Teams: FAILED. ${e instanceof Error ? e.message : e}`;
+  }
+}
