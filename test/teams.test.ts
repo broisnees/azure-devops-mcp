@@ -274,3 +274,91 @@ test("bad targets fail before any request, 403 names the missing permission", as
   expect(calls).toEqual([]);
   expect(text(await handleTeamsTool(g, "teams_list_teams", {}))).toContain("Team.ReadBasic.All");
 });
+
+// ── Who and where ─────────────────────────────────────────────────────────────
+
+const CHANNEL = "https://teams.cloud.microsoft/l/channel/19%3Aabc%40thread.tacv2/Updates?groupId=team-1&tenantId=t";
+const at = (rest: string) => `https://teams.microsoft.com/l/${rest}`;
+
+test("Teams links give the exact channel, post, reply or chat", () => {
+  const ch = { teamId: "team-1", channelId: "19:abc@thread.tacv2" };
+  expect(parseTeamsLink(CHANNEL)).toEqual(ch);
+  const post = at("message/19:abc@thread.tacv2/111?tenantId=t&groupId=team-1&parentMessageId=111&teamName=M&channelName=U");
+  expect(parseTeamsLink(post)).toEqual({ ...ch, messageId: "111" });
+  expect(parseTeamsLink(post.replace("/111?", "/222?"))).toEqual({ ...ch, messageId: "222", parentId: "111" });
+  expect(parseTeamsLink(at("message/19:x@thread.v2/333?context=%7B%22contextType%22%3A%22chat%22%7D"))).toEqual({ chatId: "19:x@thread.v2", messageId: "333" });
+  expect(parseTeamsLink(at("chat/19%3Ax%40unq.gbl.spaces/conversations"))).toEqual({ chatId: "19:x@unq.gbl.spaces" });
+  expect(parseTeamsLink(at("chat/0/0?users=a@b.c"))).toEqual({ users: ["a@b.c"] });
+  expect(parseTeamsLink(at("team/19%3Az/conversations?groupId=team-1"))).toEqual({ teamId: "team-1" });
+  for (const bad of ["https://evil.example/l/channel/a/b?groupId=c", "https://teams.microsoft.com.evil.example/l/chat/19:x/0", at("channel/19%3Aabc/Updates"), at("meetup-join/x")]) {
+    expect(() => parseTeamsLink(bad)).toThrow();
+  }
+});
+
+test("a channel link posts, a post or reply link answers in that thread", async () => {
+  mock((c) => c.method === "POST" && c.url.includes("/teams/") ? { json: { id: "m", webUrl: "https://teams/m" } } : undefined);
+  const g = await teams();
+  const send = async (link: object) => text(await handleTeamsTool(g, "teams_send_message", { message: "hi", ...link }));
+  expect(await send({ link: CHANNEL })).toBe("Message sent to Updates in Mercury. id: m\nhttps://teams/m");
+  const post = at("message/19:abc@thread.tacv2/111?groupId=team-1&parentMessageId=111");
+  expect(await send({ link: post })).toContain("Reply sent in the thread to Updates in Mercury");
+  await send({ channelId: post.replace("/111?", "/222?") }); // pasted into the wrong field
+  const base = "/teams/team-1/channels/19%3Aabc%40thread.tacv2/messages";
+  expect(posts().map((c) => c.url.split("v1.0")[1])).toEqual([base, `${base}/111/replies`, `${base}/111/replies`]);
+});
+
+test("reading a thread link shows the post and its replies", async () => {
+  const msg = (id: string) => ({ id, createdDateTime: "2026-12-20T10:00:00Z", from: { user: { displayName: "Sita" } }, body: { content: `text-${id}` } });
+  mock((c) => c.url.includes("/111/replies") ? { json: { value: [msg("222")] } } : c.url.endsWith("/messages/111") ? { json: msg("111") } : undefined);
+  const out = text(await handleTeamsTool(await teams(), "teams_get_messages", { link: at("message/19:abc@thread.tacv2/222?groupId=team-1&parentMessageId=111") }));
+  expect(out).toMatch(/^Post:[^]*text-111[^]*Replies, newest first:[^]*text-222/);
+});
+
+test("a message goes to the one person meant, or to nobody", async () => {
+  const people = [
+    { id: "s1", displayName: "Sita Rai", mail: "sita@contoso.com" },
+    { id: "s2", displayName: "Sita Raimajhi", mail: "raimajhi@contoso.com" },
+    { id: "h1", displayName: "Hari Lal", mail: "hari1@contoso.com" }, { id: "h2", displayName: "Hari Lal", mail: "hari2@contoso.com" },
+  ];
+  mock((c) => {
+    const url = decodeURIComponent(c.url);
+    const name = url.match(/startswith\(displayName,'([^']+)'/)?.[1];
+    if (name) return { json: { value: people.filter((p) => p.displayName.toLowerCase().startsWith(name.toLowerCase())) } };
+    if (c.method === "POST" && url.endsWith("/chats")) return { json: { id: `chat-${c.body.members[1]["user@odata.bind"].match(/'(.+)'/)[1]}` } };
+    if (c.method === "POST" && url.includes("/chats/")) return { json: { id: "m" } };
+    return undefined;
+  });
+  const g = await teams();
+  const send = (to: string, more = {}) => handleTeamsTool(g, "teams_send_message", { to, message: "hi", ...more });
+
+  expect(text(await send("sita rai"))).toBe("Message sent to Sita Rai <sita@contoso.com>. id: m");
+  expect(posts().map((c) => c.url.split("v1.0")[1])).toEqual(["/chats", "/chats/chat-s1/messages"]);
+  calls = [];
+  for (const [who, says] of [["Sita", "raimajhi@contoso.com"], ["Hari Lal", "2 people are called"], ["Nobody", "No one's name"]] as const) {
+    const r = await send(who);
+    expect(r.isError).toBe(true);
+    expect(text(r)).toContain(says);
+  }
+  expect((await send("sita rai", { chatId: "c" })).isError).toBe(true);
+  expect(posts()).toEqual([]);
+});
+
+// ── Formatting ────────────────────────────────────────────────────────────────
+
+test("incoming HTML becomes Markdown", () => {
+  const ids = [{ id: 0, mentioned: { user: { id: "j" } } }, { id: 1, mentioned: { user: { id: "j" } } }, { id: 2, mentioned: { user: { id: "k" } } }];
+  expect(toMarkdown('<p><at id="0">John</at>&nbsp;<at id="1">Doe</at><at id="2">Kim</at> <b>ok</b></p><attachment id="x"></attachment>', ids)).toBe("@John Doe @Kim **ok**");
+  expect(toMarkdown("<table><thead><tr><th>A</th></tr></thead><tbody><tr><td>1</td></tr></tbody></table>")).toBe("| A |\n| --- |\n| 1 |");
+  const img = '<img src="https://graph.microsoft.com/v1.0/x/hostedContents/abc=/$value" itemid="z">';
+  expect(toMarkdown(img)).toBe("[image abc=]");
+  expect(hostedContentIds(img + img)).toEqual(["abc="]);
+  expect(toMarkdown("<systemEventMessage/>")).toBe("");
+});
+
+test("outgoing text drops unsafe links and handles overlapping mentions", () => {
+  expect(toTeamsHtml("[x](javascript:alert) [y](https://a.b)", "markdown").content).toBe('<p>x <a href="https://a.b">y</a></p>');
+  const people = [{ mention: "jo", userId: "1", displayName: "Jo" }, { mention: "jo.lee@c.com", userId: "2", displayName: "Jo Lee" }];
+  const r = toTeamsHtml("@jo.lee@c.com & @jo\nbye", "text", people);
+  expect(r.content).toBe('<at id="0">Jo Lee</at> &amp; <at id="1">Jo</at><br>bye');
+  expect(() => toTeamsHtml("hello", "text", people)).toThrow("not in the message text");
+});
