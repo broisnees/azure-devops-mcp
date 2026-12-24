@@ -238,3 +238,91 @@ test("a sign-in made in a terminal is picked up without a restart", async () => 
   await new AzureDevOpsClient(session).listRepositories();
   expect([tries, switched, session.ado.token]).toEqual([2, 2, "two"]);
 });
+
+// ── Sign-in ───────────────────────────────────────────────────────────────────
+
+test("a missing browser command resolves false instead of crashing", async () => {
+  expect(await openBrowser("http://localhost/x", [["no-such-browser-command", []]])).toBe(false);
+  expect(await openBrowser("http://localhost/x", [["no-such-browser-command", []], ["true", []]])).toBe(true);
+});
+
+test("browser sign-in: the launcher gets a link without &, Microsoft gets the scope", async () => {
+  // Nothing on PATH can open a browser, so the test plays the browser
+  process.env["PATH"] = home;
+  let redirectUri = "";
+  const jwt = `x.${Buffer.from(JSON.stringify({ name: "Sita", upn: "sita@contoso.com" })).toString("base64url")}.x`;
+  mock((_m, url, body) => {
+    if (!url.includes("/oauth2/v2.0/token")) return undefined;
+    const p = Object.fromEntries(new URLSearchParams(body));
+    if (p["grant_type"] === "authorization_code") { expect(p["code"]).toBe("the-code"); redirectUri = p["redirect_uri"]!; }
+    return { access_token: jwt, expires_in: 3600, refresh_token: "r", scope: "https://graph.microsoft.com/Chat.ReadWrite" };
+  });
+  const lines: string[] = [];
+  const done = signIn({ org: "contoso" }, { interactive: false, log: (l) => lines.push(l), chooseOrg: async (o) => o[0]! });
+  while (!lines.some((l) => l.includes("Could not open a browser"))) await Bun.sleep(10);
+
+  const printed = new URL(lines.join("\n").match(/https:\/\/login\S+/)![0]);
+  const local = printed.searchParams.get("redirect_uri")!;
+  const start = await realFetch(`${local}/start`, { redirect: "manual" });
+  expect(start.status).toBe(302);
+  const target = new URL(start.headers.get("location")!);
+  expect(target.searchParams.get("scope")).toBe("499b84ac-1321-427f-aa17-267ca6975798/.default offline_access");
+
+  expect((await realFetch(`${local}/?code=evil&state=wrong`)).status).toBe(400);
+  expect((await realFetch(`${local}/?code=the-code&state=${target.searchParams.get("state")}`)).status).toBe(200);
+  await done;
+  expect(redirectUri).toBe(local);
+  const saved = JSON.parse(await readFile(join(home, ".azure-mcp-auth.json"), "utf8"));
+  expect(saved).toMatchObject({ org: "contoso", displayName: "Sita", refreshToken: "r", teamsScopes: ["Chat.ReadWrite"] });
+});
+
+test("sign_in tool: waits, asks for the organization, then reports once", async () => {
+  const session = await AuthSession.load();
+  let changed = 0, runs = 0;
+  const flow = new SignInFlow(session, () => changed++, async (_o, io) => {
+    runs++;
+    await Bun.sleep(150);
+    const org = await io.chooseOrg(["contoso", "fabrikam"]);
+    await writeFile(join(home, ".azure-mcp-auth.json"), JSON.stringify({ type: "oauth", org, token: "t" }));
+  }, 50);
+  expect((await flow.step({})).text).toContain("Waiting for the browser");
+  await Bun.sleep(200);
+  expect((await flow.step({})).text).toContain("contoso, fabrikam");
+  expect((await flow.step({ org: "nope" })).failed).toBe(true);
+  let last = await flow.step({ org: "Fabrikam" });
+  if (last.text.startsWith("Waiting")) last = await flow.step({});
+  expect(last.text).toContain("Signed in to Azure DevOps (fabrikam)");
+  expect([runs, changed, session.ado.org]).toEqual([1, 1, "fabrikam"]);
+});
+
+// ── The real process ──────────────────────────────────────────────────────────
+
+// cwd is the temp HOME because Bun would load the credentials in this repo's .env
+const run = (args: string[], stdin = "") =>
+  Bun.spawnSync([process.execPath, "run", join(ROOT, "src/index.ts"), ...args], { cwd: home, env: { HOME: home, PATH: savedEnv["PATH"]! }, stdin: Buffer.from(stdin) });
+
+test("the server starts without credentials and points to sign_in", () => {
+  const rpc = (id: number, method: string, params: object = {}) => JSON.stringify({ jsonrpc: "2.0", id, method, params });
+  const out = run([], [
+    rpc(1, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } }),
+    rpc(2, "tools/list"), rpc(3, "tools/call", { name: "list_repos", arguments: {} }), "",
+  ].join("\n")).stdout.toString().trim().split("\n").map((l) => JSON.parse(l));
+  const names = out.find((m) => m.id === 2).result.tools.map((t: any) => t.name);
+  expect(names).toContain("sign_in");
+  expect(names.length).toBe(TOOLS.length + 1);
+  const refused = out.find((m) => m.id === 3).result;
+  expect(refused.isError).toBe(true);
+  expect(text(refused)).toContain("sign_in");
+});
+
+test("install adds the server, keeps other settings, and leaves a broken config alone", async () => {
+  await mkdir(join(home, ".claude"));
+  await mkdir(join(home, ".cursor"));
+  await writeFile(join(home, ".claude.json"), '{"theme":"dark","mcpServers":{"other":{"command":"x"}}}');
+  await writeFile(join(home, ".cursor/mcp.json"), "{ // comment\n}");
+  expect(run(["install"]).exitCode).toBe(0);
+  const claude = JSON.parse(await readFile(join(home, ".claude.json"), "utf8"));
+  expect(claude.theme).toBe("dark");
+  expect(Object.keys(claude.mcpServers)).toEqual(["other", "azure"]);
+  expect(await readFile(join(home, ".cursor/mcp.json"), "utf8")).toBe("{ // comment\n}");
+});
