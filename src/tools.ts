@@ -645,274 +645,238 @@ async function getBuild(client: AzureDevOpsClient, a: Args): Promise<CallToolRes
   return ok([header, ...logs].join("\n") + skipped);
 }
 
-): Promise<CallToolResult> {
+export async function handleTool(client: AzureDevOpsClient, name: string, args: Args): Promise<CallToolResult> {
   try {
     switch (name) {
-      // ── Auth ─────────────────────────────────────────────────────────────────
+      // ── Account ────────────────────────────────────────────────────────────
       case "auth_status": {
-        if (!client.project) {
-          const projects = await client.listProjects();
-          return ok(
-            [
-              `Authenticated — org: ${client.org}`,
-              `No project selected yet.`,
-              ``,
-              `Available projects (${projects.length}):`,
-              ...projects.map((p, i) => `  ${i + 1}. ${p.name}${p.description ? `  — ${p.description}` : ""}`),
-              ``,
-              `Call switch_project(project: "<name>") to select one.`,
-            ].join("\n"),
-          );
-        }
-        const p = await client.checkPermissions();
-        return ok(
-          [
-            `Org:     ${client.org}`,
-            `Project: ${client.project}`,
-            "",
-            ...Object.entries(p.details).map(([k, v]) => `  ${v}  ${k}`),
-            "",
-            p.workItems
-              ? "Work items: ok"
-              : "Work items: FAILED — check PAT scopes at https://dev.azure.com/{org}/_usersSettings/tokens",
-          ].join("\n"),
-        );
+        const [me, checks] = await Promise.all([client.getMe(), client.project ? client.checkPermissions() : []]);
+        const head = [`Signed in as ${me.name}${me.email ? ` <${me.email}>` : ""}`, `Organization: ${client.org}`];
+        if (!client.project) return ok([...head, "No project selected. Call switch_project to see them."].join("\n"));
+        return ok([...head, `Project: ${client.project}`, ...checks.map((c) => `  ${c.label}: ${c.msg}`)].join("\n"));
       }
 
       case "switch_project": {
         const projects = await client.listProjects();
-        const name = opt<string>(args, "project");
-        if (!name) {
-          return ok(
-            [
-              `Org: ${client.org}`,
-              `Current project: ${client.project ?? "(none)"}`,
-              ``,
-              `Available projects (${projects.length}):`,
-              ...projects.map((p, i) => `  ${i + 1}. ${p.name}${p.description ? `  — ${p.description}` : ""}`),
-              ``,
-              `Call switch_project(project: "<name>") to switch.`,
-            ].join("\n"),
-          );
+        const wanted = opt<string>(args, "project");
+        if (!wanted) {
+          return ok(`Active: ${client.project ?? "none"}\nProjects in ${client.org}:\n${projects.map((p) => `  ${p.name.trim()}`).join("\n")}`);
         }
-        const match = projects.find(
-          (p) => p.name.toLowerCase() === name.toLowerCase(),
-        );
-        if (!match) {
-          return ok(
-            `Project "${name}" not found.\n\nAvailable:\n${projects.map((p) => `  • ${p.name}`).join("\n")}`,
-          );
-        }
-        await client.setProject(match.name);
-        return ok(`Switched to project: ${match.name}`);
+        const found = pick("projects", projects, (p) => p.name.trim(), wanted);
+        await client.setProject(found.name);
+        return ok(`Active project: ${found.name}${client.fromEnv ? " (until restart, since AZURE_PROJECT is set in the MCP config)" : ""}`);
       }
 
-      // ── Work items ───────────────────────────────────────────────────────────
+      // ── Work items ─────────────────────────────────────────────────────────
       case "list_work_items": {
-        const keyword = opt<string>(args, "keyword");
-        const top = pageSize(opt<number>(args, "top"));
-        const skip = Math.max(0, opt<number>(args, "skip") ?? 0);
-        const wiql = keyword
-          ? client.buildSearchWiql({ keyword, state: opt(args, "state"), type: opt(args, "type") })
-          : client.buildListWiql({
-              assignedToMe: opt<boolean>(args, "mine"),
-              currentSprint: opt<boolean>(args, "sprint"),
-              state: opt(args, "state"),
-              type: opt(args, "type"),
-            });
-        const { items, total, capped } = await client.pagedWorkItems(wiql, { skip, top });
+        const state = opt<string>(args, "state");
+        const type = opt<string>(args, "type");
+        const mine = args["mine"] === true;
+        const wiql = client.buildListWiql({
+          assignedTo: mine ? "me" : opt<string>(args, "assignedTo"),
+          openOnly: args["open"] === true || (mine && !state),
+          currentSprint: args["sprint"] === true,
+          state, type,
+          keyword: opt<string>(args, "keyword"),
+          parentId: opt<number>(args, "parentId"),
+        });
+        const skip = skipOf(args);
+        const { items, total, capped } = await client.pagedWorkItems(wiql, { skip, top: pageSize(opt<number>(args, "top")) });
+        const wrong = total === 0 ? await checkStateAndType(client, state, type) : undefined;
+        return wrong ? err(wrong) : ok(fmtPage(items, total, skip, capped));
+      }
+
+      case "query_wiql": {
+        const skip = skipOf(args);
+        const { items, total, capped } = await client.pagedWorkItems(str(args, "wiql"), { skip, top: pageSize(opt<number>(args, "top")) });
         return ok(fmtPage(items, total, skip, capped));
       }
 
       case "get_work_item": {
         const id = num(args, "id");
-        const includeImages = opt<boolean>(args, "images") ?? false;
-        const [wi, comments] = await Promise.all([
-          client.getWorkItem(id),
-          client.listComments(id).catch(() => []),
-        ]);
-
+        const past = args["history"] === true ? history(client, id) : undefined;
+        past?.catch(() => {}); // awaited below, after the item itself has had its say
+        const [wi, comments] = await Promise.all([client.getWorkItem(id), client.listComments(id)]);
+        const linkedIds = (wi.relations ?? [])
+          .filter((r) => r.rel.startsWith("System.LinkTypes."))
+          .map((r) => Number(r.url.split("/").pop()));
+        const linked = await client.listWorkItemsById([...new Set(linkedIds)], { fields: LIST_FIELDS }).catch(() => []);
         const content: CallToolResult["content"] = [
-          { type: "text", text: fmtWIFull(wi, comments) },
+          { type: "text", text: fmtWIFull(wi, comments, new Map(linked.map((w) => [w.id, w])), client.workItemUrl(wi)) },
         ];
-
-        // Images are opt-in — they're large and slow to download
-        if (includeImages) {
-          const htmlFields = [
-            wi.fields["System.Description"],
-            wi.fields["Microsoft.VSTS.Common.AcceptanceCriteria"],
-            wi.fields["Microsoft.VSTS.TCM.ReproSteps"],
-          ].filter(Boolean).map(String);
-
-          const imgUrls: string[] = [];
-          const seen = new Set<string>();
-          for (const html of htmlFields) {
-            for (const u of extractImageUrls(html, 4)) {
-              if (!seen.has(u)) { seen.add(u); imgUrls.push(u); }
-              if (imgUrls.length >= 4) break;
-            }
-          }
-          const images = (await Promise.all(imgUrls.map((u) => client.downloadAttachment(u)))).filter(Boolean);
-          content.push(...images.map((img) => ({ type: "image" as const, data: img!.data, mimeType: img!.mimeType })));
+        if (past) content.push({ type: "text", text: await past });
+        if (args["images"] === true) {
+          const urls = ["System.Description", "Microsoft.VSTS.Common.AcceptanceCriteria", "Microsoft.VSTS.TCM.ReproSteps"]
+            .flatMap((f) => extractImageUrls(String(wi.fields[f] ?? "")));
+          const images = await Promise.all([...new Set(urls)].slice(0, 8).map((u) => client.downloadAttachment(u)));
+          for (const i of images) if (i) content.push({ type: "image", ...i });
+          const lost = images.filter((i) => !i).length;
+          if (lost) content.push({ type: "text", text: `${lost} image(s) could not be shown: unreachable, too large, or not a PNG, JPEG, GIF or WebP.` });
         }
-
         return { content };
       }
 
-      case "create_work_item":
-        return ok(
-          `Created:\n\n${fmtWI(
-            await client.createWorkItem({
-              type: str(args, "type"),
-              title: str(args, "title"),
-              description: opt(args, "description"),
-              assignedTo: opt(args, "assignedTo"),
-              priority: opt(args, "priority"),
-              tags: opt(args, "tags"),
-              iterationPath: opt(args, "iterationPath"),
-              areaPath: opt(args, "areaPath"),
-              parentId: opt(args, "parentId"),
-              state: opt(args, "state"),
-              storyPoints: opt(args, "storyPoints"),
-              acceptanceCriteria: opt(args, "acceptanceCriteria"),
-              reproSteps: opt(args, "reproSteps"),
-            }),
-          )}`,
-        );
+      case "create_work_item": {
+        const wi = await client.createWorkItem({
+          ...(await workItemInput(client, args)), type: str(args, "type"), title: str(args, "title"),
+        });
+        return ok(`Created ${fmtWI(wi)}\n${client.workItemUrl(wi)}`);
+      }
 
-      case "update_work_item":
-        return ok(
-          `Updated:\n\n${fmtWI(
-            await client.updateWorkItem({
-              id: num(args, "id"),
-              title: opt(args, "title"),
-              state: opt(args, "state"),
-              assignedTo: opt(args, "assignedTo"),
-              priority: opt(args, "priority"),
-              iterationPath: opt(args, "iterationPath"),
-              areaPath: opt(args, "areaPath"),
-              storyPoints: opt(args, "storyPoints"),
-              tags: opt(args, "tags"),
-              comment: opt(args, "comment"),
-            }),
-          )}`,
-        );
+      case "update_work_item": {
+        const wi = await client.updateWorkItem({
+          ...(await workItemInput(client, args)), id: num(args, "id"), comment: html(args, "comment"),
+        });
+        return ok(`Updated ${fmtWI(wi)}\n${client.workItemUrl(wi)}`);
+      }
 
       case "add_comment": {
-        const c = await client.addComment(num(args, "workItemId"), str(args, "text"));
-        return ok(`Comment #${c.id} added by ${c.createdBy.displayName} at ${c.createdDate.slice(0, 16)}`);
+        const commentId = opt<number>(args, "commentId");
+        const body = markdownToHtml(str(args, "text"));
+        const c = commentId !== undefined
+          ? await client.updateComment(num(args, "id"), commentId, body)
+          : await client.addComment(num(args, "id"), body);
+        return ok(`Comment ${c.id} ${commentId !== undefined ? "updated" : "added"} on #${num(args, "id")}.`);
       }
 
-      case "list_comments": {
-        const comments = await client.listComments(num(args, "workItemId"));
-        if (comments.length === 0) return ok("No comments on this work item.");
-        return ok(
-          comments
-            .map((c) =>
-              [
-                `#${c.id} — ${c.createdBy.displayName} at ${c.createdDate.slice(0, 16)}`,
-                c.text,
-              ].join("\n"),
-            )
-            .join("\n\n"),
-        );
-      }
-
-      case "update_comment": {
-        const c = await client.updateComment(
-          num(args, "workItemId"),
-          num(args, "commentId"),
-          str(args, "text"),
-        );
-        return ok(`Comment #${c.id} updated.`);
-      }
-
-      case "delete_comment": {
-        await client.deleteComment(num(args, "workItemId"), num(args, "commentId"));
-        return ok(`Comment #${num(args, "commentId")} deleted.`);
-      }
+      case "delete_comment":
+        await client.deleteComment(num(args, "id"), num(args, "commentId"));
+        return ok(`Comment ${num(args, "commentId")} deleted from #${num(args, "id")}.`);
 
       case "delete_work_item": {
-        const destroy = opt<boolean>(args, "destroy") ?? false;
+        const destroy = args["destroy"] === true;
         await client.deleteWorkItem(num(args, "id"), destroy);
-        return ok(
-          destroy
-            ? `Work item #${num(args, "id")} permanently destroyed.`
-            : `Work item #${num(args, "id")} moved to Recycle Bin (recoverable).`,
-        );
-      }
-
-      case "list_child_work_items": {
-        const rootId = num(args, "id");
-        const recursive = opt<boolean>(args, "recursive") ?? false;
-        const lines: string[] = [];
-        const walk = async (parentId: number, depth: number): Promise<void> => {
-          const kids = await client.getWorkItemChildren(parentId);
-          for (const k of kids) {
-            lines.push(fmtWI(k).replace(/^/gm, "  ".repeat(depth)));
-            if (recursive) await walk(k.id, depth + 1);
-          }
-        };
-        await walk(rootId, 0);
-        return ok(lines.length ? `Children of #${rootId}:\n\n${lines.join("\n")}` : `#${rootId} has no child work items.`);
+        return ok(`#${num(args, "id")} ${destroy ? "permanently deleted" : "moved to the Recycle Bin"}.`);
       }
 
       case "link_work_items": {
-        const wi = await client.linkWorkItems(
-          num(args, "sourceId"),
-          num(args, "targetId"),
-          str(args, "linkType"),
-          opt<string>(args, "comment"),
-        );
-        const relCount = wi.relations?.length ?? 0;
-        return ok(
-          `Linked #${num(args, "sourceId")} → #${num(args, "targetId")} (${str(args, "linkType").split(".").pop()})\nWork item #${wi.id} now has ${relCount} relation(s).`,
-        );
+        const type = str(args, "linkType");
+        await client.linkWorkItems(num(args, "sourceId"), num(args, "targetId"), LINKS[type]!, opt<string>(args, "comment"));
+        return ok(`#${num(args, "targetId")} is now ${type === "related" ? "related to" : `the ${type} of`} #${num(args, "sourceId")}.`);
       }
 
-      case "query_wiql": {
+      // ── Planning ───────────────────────────────────────────────────────────
+      case "get_sprint": {
+        const team = await client.resolveTeam(opt<string>(args, "team"));
+        const dates = (i: { attributes: { startDate?: string; finishDate?: string } }) =>
+          i.attributes.startDate ? `${day(i.attributes.startDate)} to ${day(i.attributes.finishDate)}` : "no dates";
+        const now = await client.getCurrentIteration(team);
+        if (args["all"] === true) {
+          const all = await client.listIterations(team);
+          return ok(`Sprints of ${team}:\n${all.map((i) => `  ${i.name} (${dates(i)})${i.id === now?.id ? " current" : ""}  ${i.path}`).join("\n") || "  none"}`);
+        }
+        if (!now) return ok(`${team} has no current sprint. Pass all: true to see every sprint.`);
+        const end = now.attributes.finishDate;
+        const ended = end !== undefined && Date.parse(end) + 86_400_000 < Date.now();
+        const capacity = await client.listTeamCapacities(team, now.id).catch(() => []);
+        return ok([
+          `${now.name} · ${team}`,
+          `${dates(now)}${ended ? ". It has ended, and Azure DevOps still treats it as current because no later sprint has dates" : ""}`,
+          `iterationPath: ${now.path}`,
+          ...capacity.map((c) => {
+            const hours = c.activities.reduce((n, x) => n + x.capacityPerDay, 0);
+            const off = c.daysOff?.length ? `, off ${c.daysOff.map((d) => `${day(d.start)} to ${day(d.end)}`).join(", ")}` : "";
+            return `  ${c.teamMember.displayName}: ${hours}h/day${off}`;
+          }),
+        ].join("\n"));
+      }
+
+      case "get_backlog": {
+        const team = await client.resolveTeam(opt<string>(args, "team"));
         const top = pageSize(opt<number>(args, "top"));
-        const skip = Math.max(0, opt<number>(args, "skip") ?? 0);
-        const { items, total, capped } = await client.pagedWorkItems(str(args, "wiql"), { skip, top });
-        if (total === 0) return ok("Query returned 0 results.");
-        return ok(fmtPage(items, total, skip, capped));
+        const skip = skipOf(args);
+        const { items, total } = await client.getBacklog(team, opt<string>(args, "level"), skip, top);
+        return ok(`Backlog of ${team}, highest priority first. ${fmtPage(items, total, skip)}`);
       }
 
-      // ── Builds ───────────────────────────────────────────────────────────────
-      case "list_builds": {
-        type S = "all" | "inProgress" | "completed" | "cancelling" | "notStarted";
-        type R = "succeeded" | "failed" | "canceled" | "partiallySucceeded";
-        const builds = await client.listBuilds({
-          pipelineId: opt<number>(args, "pipelineId"),
-          branch: opt<string>(args, "branch"),
-          status: opt<S>(args, "status"),
-          result: opt<R>(args, "result"),
-          top: opt<number>(args, "top") ?? 10,
-        });
-        if (builds.length === 0) return ok("No builds found.");
-        return ok(
-          builds
-            .map((b) => {
-              const dur =
-                b.startTime && b.finishTime
-                  ? `${Math.round((new Date(b.finishTime).getTime() - new Date(b.startTime).getTime()) / 60000)}m`
-                  : "—";
-              const icon =
-                b.result === "succeeded" ? "✅"
-                : b.result === "failed" ? "❌"
-                : b.result === "canceled" ? "⏹"
-                : b.status === "inProgress" ? "🔄"
-                : "○";
-              return [
-                `${icon} #${b.id} ${b.buildNumber}`,
-                `   Pipeline: ${b.definition.name}`,
-                `   Branch:   ${b.sourceBranch.replace("refs/heads/", "")}`,
-                `   Duration: ${dur}`,
-                `   URL:      ${b._links.web.href}`,
-              ].join("\n");
-            })
-            .join("\n\n"),
-        );
+      case "get_board": {
+        const team = await client.resolveTeam(opt<string>(args, "team"));
+        const boards = await client.listBoards(team);
+        if (!boards.length) return ok(`${team} has no boards.`);
+        const wanted = opt<string>(args, "board");
+        const board = await client.getBoard(team, (wanted ? pick("boards", boards, (b) => b.name, wanted) : boards[0]!).id);
+        const others = boards.filter((b) => b.name !== board.name).map((b) => b.name);
+        return ok([
+          `Board ${board.name} · ${team}${others.length ? ` (others: ${others.join(", ")})` : ""}`,
+          ...board.columns.map((c) => {
+            const states = Object.entries(c.stateMappings).map(([t, s]) => `${t}: ${s}`).join(", ");
+            return `  ${c.name}${c.itemLimit > 0 ? ` (WIP limit ${c.itemLimit})` : ""}  ${states}`;
+          }),
+        ].join("\n"));
+      }
+
+      case "list_team_members": {
+        const team = await client.resolveTeam(opt<string>(args, "team"));
+        const members = await client.getTeamMembers(team);
+        return ok(`${team}:\n${members.map((m) => `  ${m.identity.displayName} <${m.identity.uniqueName}>${m.isTeamAdmin ? " admin" : ""}`).join("\n")}`);
+      }
+
+      case "list_paths": {
+        const kind = opt<string>(args, "kind");
+        const [sprints, areas] = await Promise.all([
+          kind === "area" ? [] : client.listIterationPaths(),
+          kind === "iteration" ? [] : client.listAreaPaths(),
+        ]);
+        return ok([
+          ...(kind === "area" ? [] : ["iterationPath:", ...sprints.map((p) => `  ${p.path}${p.startDate ? ` (${day(p.startDate)} to ${day(p.finishDate)})` : ""}`)]),
+          ...(kind === "iteration" ? [] : ["areaPath:", ...areas.map((p) => `  ${p.path}`)]),
+        ].join("\n"));
+      }
+
+      // ── Code ───────────────────────────────────────────────────────────────
+      case "list_repos": {
+        const repos = await client.listRepositories();
+        return ok(repos.map((r) =>
+          `${r.name}${r.isDisabled ? " (disabled)" : ""}  default: ${r.defaultBranch ? br(r.defaultBranch) : "empty repo"}  ${r.webUrl}`,
+        ).join("\n") || "No repos.");
+      }
+
+      case "list_branches": {
+        const r = await client.resolveRepo(opt<string>(args, "repo"));
+        const q = opt<string>(args, "query")?.toLowerCase() ?? "";
+        const all = (await client.listBranches(r.id)).filter((b) => b.name.toLowerCase().includes(q));
+        const skip = skipOf(args);
+        const shown = all.slice(skip, skip + pageSize(opt<number>(args, "top")));
+        if (!shown.length) return ok(all.length ? `Nothing at skip: ${skip}. There are ${all.length} branches.` : "No branches match.");
+        const end = skip + shown.length;
+        return ok([
+          `Showing ${skip + 1}-${end} of ${all.length}:`,
+          ...shown.map((b) => `${b.name}${b.isBaseVersion ? " (default)" : `  ${b.aheadCount} ahead, ${b.behindCount} behind`}  ${day(b.commit?.committer?.date)} ${b.commit?.committer?.name ?? ""}`.trimEnd()),
+          end < all.length ? `\nMore available. Call again with skip: ${end}` : "",
+        ].join("\n").trimEnd());
+      }
+
+      case "list_commits": {
+        const r = await client.resolveRepo(opt<string>(args, "repo"));
+        const top = pageSize(opt<number>(args, "top"));
+        const skip = skipOf(args);
+        const commits = await client.listCommits(r.id, opt<string>(args, "branch"), top, skip);
+        if (!commits.length) return ok("No commits.");
+        const body = commits.map((c) => `${c.commitId.slice(0, 8)} ${day(c.author.date)} ${c.author.name}: ${c.comment.split("\n")[0]}`).join("\n");
+        return ok(fmtOffsetPage(body, commits.length, skip, top));
+      }
+
+      case "get_file": {
+        const r = await client.resolveRepo(opt<string>(args, "repo"));
+        const path = `/${(opt<string>(args, "path") ?? "").replace(/^\/+|\/+$/g, "")}`;
+        const at = opt<string>(args, "branch");
+        const recursive = args["recursive"] === true;
+        // Most calls want a file. Azure DevOps refuses a folder here, and only then is it listed
+        const content = path === "/" || recursive ? undefined : await client.getFileContent(r.id, path, at)
+          .catch((e) => { if (e instanceof ApiError && ![401, 403, 404, 429].includes(e.status)) return undefined; throw e; });
+        if (content === undefined) {
+          const inside = (await client.listFiles(r.id, path, at, recursive)).filter((e) => e.path !== path);
+          const shown = inside.slice(0, 500).map((e) => `${e.path}${e.isFolder ? "/" : ""}`);
+          return ok(`${r.name}:${path}\n${shown.join("\n") || "(empty)"}${inside.length > 500 ? `\n${inside.length - 500} more. Pass a deeper path.` : ""}`);
+        }
+        if (content === null) return ok(`${path} is a binary file.`);
+        const all = content.split(/\r?\n/);
+        const start = Math.max(1, Math.floor(opt<number>(args, "startLine") ?? 1));
+        const count = Math.min(2000, Math.max(1, Math.floor(opt<number>(args, "lines") ?? 500)));
+        if (start > all.length) return err(`${path} has ${all.length} lines.`);
+        const end = Math.min(all.length, start + count - 1);
+        const more = end < all.length ? `\n\n(${all.length - end} more lines. Call again with startLine: ${end + 1})` : "";
+        return ok(`${path} lines ${start}-${end} of ${all.length}\n\n${all.slice(start - 1, end).join("\n")}${more}`);
       }
 
       // ── Pull requests ─────────────────────────────────────────────────────────
