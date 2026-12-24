@@ -879,624 +879,244 @@ export async function handleTool(client: AzureDevOpsClient, name: string, args: 
         return ok(`${path} lines ${start}-${end} of ${all.length}\n\n${all.slice(start - 1, end).join("\n")}${more}`);
       }
 
-      // ── Pull requests ─────────────────────────────────────────────────────────
+      // ── Pull requests ──────────────────────────────────────────────────────
       case "list_pull_requests": {
-        const top = pageSize(opt<number>(args, "top") ?? 20);
-        const skip = Math.max(0, opt<number>(args, "skip") ?? 0);
-        const prs = await client.listPullRequests(
-          str(args, "repo"),
-          (opt(args, "status") ?? "active") as "active" | "completed" | "abandoned" | "all",
-          top,
-          skip,
-        );
-        if (prs.length === 0) return ok(skip > 0 ? "No more pull requests." : "No pull requests found.");
-        const body = prs
-          .map((pr) =>
-            [
-              `#${pr.pullRequestId} [${pr.status}${pr.isDraft ? "/draft" : ""}] ${pr.title}`,
-              `  By:     ${pr.createdBy.displayName}`,
-              `  Branch: ${pr.sourceRefName.replace("refs/heads/", "")} → ${pr.targetRefName.replace("refs/heads/", "")}`,
-              `  Merge:  ${pr.mergeStatus}`,
-              pr.reviewers.length
-                ? `  Votes:  ${pr.reviewers.map((r) => `${r.displayName}:${voteLabel(r.vote)}`).join(", ")}`
-                : "",
-            ]
-              .filter(Boolean)
-              .join("\n"),
-          )
-          .join("\n\n");
+        const top = pageSize(opt<number>(args, "top"));
+        const skip = skipOf(args);
+        const [repoName, by, reviewer] = ["repo", "createdBy", "reviewer"].map((k) => opt<string>(args, k));
+        const [repoId, creatorId, reviewerId] = await Promise.all([
+          repoName ? client.resolveRepo(repoName).then((r) => r.id) : undefined,
+          by ? client.resolvePerson(by) : undefined,
+          reviewer ? client.resolvePerson(reviewer) : undefined,
+        ]);
+        const prs = await client.listPullRequests({
+          repoId, creatorId, reviewerId, targetBranch: opt<string>(args, "targetBranch"),
+          status: opt<string>(args, "status") ?? "active", top, skip,
+        });
+        if (!prs.length) return ok("No pull requests match.");
+        const body = prs.map((p) => {
+          const votes = p.reviewers.filter((r) => r.vote).map((r) => `${r.displayName} ${voteLabel(r.vote)}`);
+          return [
+            `!${p.pullRequestId} [${p.status}${p.isDraft ? ", draft" : ""}] ${p.title}`,
+            `  ${p.repository?.name}: ${br(p.sourceRefName)} → ${br(p.targetRefName)} · ${p.createdBy.displayName} · ${day(p.creationDate)}`,
+            [p.mergeStatus === "conflicts" ? "CONFLICTS" : "", votes.join(", ") || "no votes"].filter(Boolean).join(" · ").replace(/^/, "  "),
+          ].join("\n");
+        }).join("\n");
         return ok(fmtOffsetPage(body, prs.length, skip, top));
       }
 
+      case "get_pull_request": {
+        const id = num(args, "id");
+        const p = await client.getPullRequest(id);
+        const repoId = p.repository!.id;
+        const [changes, threads, workItems] = await Promise.all([
+          client.listPullRequestChanges(repoId, id),
+          client.listPullRequestThreads(repoId, id),
+          client.listPullRequestWorkItems(repoId, id),
+        ]);
+        const talk = threads.filter((t) => !t.isDeleted && t.comments.some((c) => c.commentType === "text" && !c.isDeleted));
+        // A general comment has no status, and nothing marks it as dealt with
+        const open = talk.filter((t) => !t.status || t.status === "active" || t.status === "pending");
+        const shown = args["resolved"] === true ? talk : open;
+        const items = await client.listWorkItemsById(workItems, { fields: LIST_FIELDS }).catch(() => []);
+        const section = (title: string, lines: string[]) => `\n## ${title}\n${lines.join("\n") || "None"}`;
+        return ok([
+          `# !${id} ${p.title}`,
+          client.pullRequestUrl(p),
+          `${p.status}${p.isDraft ? ", draft" : ""} · ${p.repository!.name}: ${br(p.sourceRefName)} → ${br(p.targetRefName)}`,
+          `By ${p.createdBy.displayName} on ${day(p.creationDate)}${p.closedDate ? `, closed ${day(p.closedDate)}` : ""}`,
+          `Merge: ${p.mergeStatus}${p.autoCompleteSetBy ? `, auto-complete set by ${p.autoCompleteSetBy.displayName}` : ""}`,
+          p.labels?.length ? `Labels: ${p.labels.map((l) => l.name).join(", ")}` : "",
+          section("Description", [p.description ?? ""].filter(Boolean)),
+          section("Reviewers", p.reviewers.map((r) => `${r.displayName}${r.isRequired ? " (required)" : ""}: ${voteLabel(r.vote)}`)),
+          section("Work items", items.map(fmtWI)),
+          section(`Changed files (${changes.files.length}), read them with get_pr_diff`,
+            changes.files.map((c) => `${c.changeType} ${c.item.path}${c.originalPath ? ` (from ${c.originalPath})` : ""}`)),
+          section(`Comments (${open.length} open, ${talk.length - open.length} resolved${shown === open && talk.length > open.length ? ", hidden" : ""})`, shown.map(fmtThread)),
+        ].filter(Boolean).join("\n"));
+      }
+
+      case "get_pr_diff":
+        return ok(await prDiff(client, num(args, "id"), opt<string>(args, "path")));
+
       case "create_pr": {
-        const repo = str(args, "repo");
-        const targetBranch =
-          opt<string>(args, "targetBranch") ??
-          (await client.getRepository(repo)).defaultBranch ??
-          "main";
-        let pr = await client.createPullRequest({
-          repoId: repo,
+        const r = await client.resolveRepo(opt<string>(args, "repo"));
+        let p = await client.createPullRequest({
+          repoId: r.id,
           title: str(args, "title"),
           sourceBranch: str(args, "sourceBranch"),
-          targetBranch,
+          targetBranch: opt<string>(args, "targetBranch") ?? r.defaultBranch ?? "main",
           description: opt<string>(args, "description"),
           isDraft: opt<boolean>(args, "isDraft"),
           reviewers: opt<string[]>(args, "reviewers"),
           workItemIds: opt<number[]>(args, "workItemIds"),
         });
-        if (opt<boolean>(args, "autoComplete")) {
-          pr = await client.updatePullRequest(repo, pr.pullRequestId, {
-            autoCompleteSetBy: { id: await client.getMyIdentityId() },
-            completionOptions: { mergeStrategy: "squash", deleteSourceBranch: true },
-          });
+        let note = "";
+        if (args["autoComplete"] === true) {
+          // The PR exists by now, so a failure here must not look like nothing was created
+          try {
+            p = await client.updatePullRequest(r.id, p.pullRequestId, {
+              autoCompleteSetBy: { id: (await client.getMe()).id },
+              completionOptions: { mergeStrategy: "squash", deleteSourceBranch: true },
+            });
+          } catch (e) { note = `\nAuto-complete was not set: ${e instanceof Error ? e.message : e}`; }
         }
-        return ok(
-          [
-            `Pull request created:`,
-            `  #${pr.pullRequestId}  ${pr.title}`,
-            `  ${pr.sourceRefName.replace("refs/heads/", "")} → ${pr.targetRefName.replace("refs/heads/", "")}`,
-            `  Status: ${pr.status}${pr.isDraft ? " (draft)" : ""}`,
-            pr.reviewers.length ? `  Reviewers: ${pr.reviewers.map((r) => r.displayName).join(", ")}` : "",
-            pr.autoCompleteSetBy ? `  Auto-complete: on` : "",
-          ]
-            .filter(Boolean)
-            .join("\n"),
-        );
-      }
-
-      case "get_pull_request": {
-        const repo = str(args, "repo");
-        const id = num(args, "id");
-        const [pr, changes, threads, wiIds] = await Promise.all([
-          client.getPullRequest(repo, id),
-          client.listPullRequestChanges(repo, id).catch(() => []),
-          client.listPullRequestThreads(repo, id).catch(() => []),
-          client.listPullRequestWorkItems(repo, id).catch(() => []),
-        ]);
-        const br = (r: string) => r.replace("refs/heads/", "");
-        const reviewers = pr.reviewers.map(
-          (r) => `  • ${r.displayName}${r.isRequired ? " (required)" : ""}: ${voteLabel(r.vote)}`,
-        );
-        const userThreads = threads.filter(
-          (t) => !t.isDeleted && t.comments.some((c) => c.commentType === "text"),
-        );
-        const open = userThreads.filter((t) => t.status === "active" || t.status === "pending");
-        const files = changes
-          .filter((c) => !c.item.isFolder)
-          .map((c) => `  ${c.changeType.padEnd(8)} ${c.item.path}${c.originalPath ? `  (from ${c.originalPath})` : ""}`);
-        return ok(
-          [
-            `# PR #${pr.pullRequestId}: ${pr.title}`,
-            ``,
-            `Status:  ${pr.status}${pr.isDraft ? " (draft)" : ""}`,
-            `Branch:  ${br(pr.sourceRefName)} → ${br(pr.targetRefName)}`,
-            `Merge:   ${pr.mergeStatus}`,
-            `By:      ${pr.createdBy.displayName} · ${pr.creationDate.slice(0, 10)}`,
-            pr.closedDate ? `Closed:  ${pr.closedDate.slice(0, 10)}` : "",
-            pr.autoCompleteSetBy ? `Auto-complete: set by ${pr.autoCompleteSetBy.displayName}` : "",
-            pr.labels?.length ? `Labels:  ${pr.labels.map((l) => l.name).join(", ")}` : "",
-            pr.repository?.webUrl ? `URL:     ${pr.repository.webUrl}/pullrequest/${pr.pullRequestId}` : "",
-            pr.description ? `\n## Description\n${pr.description}` : "",
-            `\n## Reviewers\n${reviewers.length ? reviewers.join("\n") : "  none"}`,
-            wiIds.length ? `\n## Linked Work Items\n  ${wiIds.map((w) => `#${w}`).join(", ")}` : "",
-            `\n## Comments\n  ${userThreads.length} thread(s), ${open.length} open. Use list_pr_comments to read them.`,
-            `\n## Changed Files (${files.length})\n${files.join("\n") || "  none"}`,
-          ]
-            .filter(Boolean)
-            .join("\n"),
-        );
-      }
-
-      case "list_pr_comments": {
-        const includeResolved = opt<boolean>(args, "includeResolved") ?? true;
-        const threads = (await client.listPullRequestThreads(str(args, "repo"), num(args, "id")))
-          .filter((t) => !t.isDeleted && t.comments.some((c) => c.commentType === "text"))
-          .filter((t) => includeResolved || t.status === "active" || t.status === "pending");
-        if (threads.length === 0) return ok("No comment threads.");
-        return ok(
-          threads
-            .map((t) => {
-              const ctx = t.threadContext;
-              const line = ctx?.rightFileStart?.line ?? ctx?.leftFileStart?.line;
-              const where = ctx ? `${ctx.filePath}${line ? `:${line}` : ""}` : "general";
-              const comments = t.comments
-                .filter((c) => c.commentType === "text" && !c.isDeleted)
-                .map((c) => `  ${c.parentCommentId ? "↳ " : ""}${c.author.displayName} · ${c.publishedDate.slice(0, 16).replace("T", " ")}\n${indent(c.content ?? "", c.parentCommentId ? 6 : 4)}`);
-              return `Thread #${t.id} [${t.status ?? "—"}] ${where}\n${comments.join("\n")}`;
-            })
-            .join("\n\n"),
-        );
+        return ok(`Opened !${p.pullRequestId} ${p.title}\n${br(p.sourceRefName)} → ${br(p.targetRefName)}${p.isDraft ? " (draft)" : ""}${p.autoCompleteSetBy ? ", auto-complete on" : ""}\n${client.pullRequestUrl(p, r)}${note}`);
       }
 
       case "add_pr_comment": {
-        const repo = str(args, "repo");
         const id = num(args, "id");
-        const threadId = opt<number>(args, "threadId");
-        if (threadId != null) {
-          const c = await client.replyToPullRequestThread(repo, id, threadId, str(args, "text"));
-          return ok(`Replied in thread #${threadId} (comment ${c.id}).`);
-        }
+        const body = opt<string>(args, "text");
+        const status = opt<string>(args, "status");
         const filePath = opt<string>(args, "filePath");
-        const t = await client.createPullRequestThread(
-          repo,
-          id,
-          str(args, "text"),
-          filePath ? { path: filePath, line: opt<number>(args, "line") } : undefined,
-        );
-        return ok(`Thread #${t.id} created on PR #${id}${filePath ? ` at ${filePath}${opt<number>(args, "line") ? `:${opt<number>(args, "line")}` : ""}` : ""}.`);
-      }
-
-      case "update_pr_thread": {
-        await client.setPullRequestThreadStatus(
-          str(args, "repo"),
-          num(args, "id"),
-          num(args, "threadId"),
-          str(args, "status"),
-        );
-        return ok(`Thread #${num(args, "threadId")} set to ${str(args, "status")}.`);
+        let threadId = opt<number>(args, "threadId");
+        if (!body && !(threadId && status)) return err("Pass text, or threadId with status.");
+        if (threadId && filePath) return err("Pass threadId to reply, or filePath for a new comment, not both.");
+        const line = opt<number>(args, "line");
+        if (line !== undefined && !filePath) return err("line needs filePath.");
+        const repoId = await client.repoOfPullRequest(id);
+        const done: string[] = [];
+        if (body && threadId) {
+          await client.replyToPullRequestThread(repoId, id, threadId, body);
+          done.push(`Replied in thread ${threadId} on !${id}`);
+        } else if (body) {
+          threadId = (await client.createPullRequestThread(repoId, id, body, filePath ? { path: filePath, line } : undefined)).id;
+          done.push(`Started thread ${threadId} on !${id}${filePath ? ` at ${filePath}${line ? `:${line}` : ""}` : ""}`);
+        }
+        if (status) {
+          try {
+            await client.setPullRequestThreadStatus(repoId, id, threadId!, status);
+            done.push(`Thread ${threadId} set to ${status}`);
+          } catch (e) {
+            if (!done.length) throw e;
+            done.push(`The status was not changed: ${e instanceof Error ? e.message : e}. The comment is posted, don't send it again`);
+          }
+        }
+        return ok(`${done.join(". ")}.`);
       }
 
       case "vote_pr": {
-        const vote = PR_VOTES[str(args, "vote")];
-        if (vote == null) return fail(`Unknown vote "${str(args, "vote")}". Use one of: ${Object.keys(PR_VOTES).join(", ")}`);
-        await client.setPullRequestVote(str(args, "repo"), num(args, "id"), vote);
-        return ok(`Voted ${voteLabel(vote)} on PR #${num(args, "id")}.`);
-      }
-
-      case "manage_pr_reviewers": {
-        const repo = str(args, "repo");
         const id = num(args, "id");
-        const add = opt<string[]>(args, "add") ?? [];
-        const remove = opt<string[]>(args, "remove") ?? [];
-        if (!add.length && !remove.length) return fail("Pass reviewers to add and/or remove.");
-        const required = opt<boolean>(args, "required") ?? false;
-        const added = await Promise.all(add.map((r) => client.addPullRequestReviewer(repo, id, r, required)));
-        await Promise.all(remove.map((r) => client.removePullRequestReviewer(repo, id, r)));
-        return ok(
-          [
-            added.length ? `Added${required ? " (required)" : ""}: ${added.map((r) => r.displayName).join(", ")}` : "",
-            remove.length ? `Removed: ${remove.join(", ")}` : "",
-          ]
-            .filter(Boolean)
-            .join("\n"),
-        );
+        const vote = PR_VOTES[str(args, "vote")]!;
+        await client.setPullRequestVote(await client.repoOfPullRequest(id), id, vote);
+        return ok(`Your vote on !${id}: ${voteLabel(vote)}.`);
       }
 
       case "update_pr": {
-        const repo = str(args, "repo");
         const id = num(args, "id");
+        const current = await client.getPullRequest(id);
+        const repoId = current.repository!.id;
+        const add = opt<string[]>(args, "addReviewers") ?? [];
+        const remove = opt<string[]>(args, "removeReviewers") ?? [];
         const action = opt<string>(args, "action");
-        const body: Record<string, unknown> = {};
+        const body: Args = {};
         for (const k of ["title", "description", "isDraft"]) if (args[k] != null) body[k] = args[k];
         const completionOptions = {
           mergeStrategy: opt<string>(args, "mergeStrategy") ?? "squash",
           deleteSourceBranch: opt<boolean>(args, "deleteSourceBranch") ?? true,
           ...(opt<string>(args, "mergeMessage") ? { mergeCommitMessage: opt<string>(args, "mergeMessage") } : {}),
         };
-        if (action === "complete") {
-          const cur = await client.getPullRequest(repo, id);
-          body["status"] = "completed";
-          body["lastMergeSourceCommit"] = cur.lastMergeSourceCommit;
-          body["completionOptions"] = completionOptions;
-        } else if (action === "abandon") {
-          body["status"] = "abandoned";
-        } else if (action === "reactivate") {
-          body["status"] = "active";
-        } else if (action === "auto_complete") {
-          body["autoCompleteSetBy"] = { id: await client.getMyIdentityId() };
-          body["completionOptions"] = completionOptions;
-        } else if (action === "cancel_auto_complete") {
-          body["autoCompleteSetBy"] = { id: "00000000-0000-0000-0000-000000000000" };
+        switch (action) {
+          case "complete":
+            Object.assign(body, { status: "completed", lastMergeSourceCommit: current.lastMergeSourceCommit, completionOptions });
+            break;
+          case "auto_complete":
+            Object.assign(body, { autoCompleteSetBy: { id: (await client.getMe()).id }, completionOptions });
+            break;
+          case "cancel_auto_complete":
+            body["autoCompleteSetBy"] = { id: "00000000-0000-0000-0000-000000000000" };
+            break;
+          case "abandon": body["status"] = "abandoned"; break;
+          case "reactivate": body["status"] = "active"; break;
         }
-        if (Object.keys(body).length === 0) return fail("Nothing to update. Pass a field to change or an action.");
-        const pr = await client.updatePullRequest(repo, id, body);
-        return ok(
-          [
-            `PR #${pr.pullRequestId}: ${pr.title}`,
-            `  Status: ${pr.status}${pr.isDraft ? " (draft)" : ""}`,
-            `  Merge:  ${pr.mergeStatus}`,
-            pr.autoCompleteSetBy ? `  Auto-complete: set by ${pr.autoCompleteSetBy.displayName}` : "",
-          ]
-            .filter(Boolean)
-            .join("\n"),
-        );
+        const changing = Object.keys(body).length > 0;
+        if (!changing && !add.length && !remove.length) return err("Nothing to update. Pass a field, reviewers, or an action.");
+
+        // Look everyone up before changing anything, so a typo in one name leaves the PR as it was
+        const people = (who: string[]) => Promise.all(who.map(async (name) => ({ name, id: await client.resolvePerson(name) })));
+        const [adding, removing] = await Promise.all([people(add), people(remove)]);
+        const required = args["requiredReviewers"] === true;
+        const lines: string[] = [];
+        try {
+          for (const { name: who, id: personId } of adding) {
+            const now = current.reviewers.find((r) => r.id === personId);
+            if (now && (now.isRequired || !required)) { lines.push(`${now.displayName} already is a reviewer`); continue; }
+            const r = await client.addPullRequestReviewer(repoId, id, personId, required, now?.vote);
+            lines.push(`Added ${required ? "required " : ""}reviewer ${r.displayName ?? who}`);
+          }
+          for (const { name: who, id: personId } of removing) {
+            await client.removePullRequestReviewer(repoId, id, personId);
+            lines.push(`Removed reviewer ${who}`);
+          }
+          if (changing) {
+            const p = await client.updatePullRequest(repoId, id, body);
+            // Azure DevOps merges in the background and can still refuse
+            const pending = action === "complete" && p.status !== "completed" ? ". The merge is still running, check with get_pull_request" : "";
+            lines.push(`${p.status}${p.isDraft ? ", draft" : ""}, merge ${p.mergeStatus}${p.autoCompleteSetBy ? `, auto-complete set by ${p.autoCompleteSetBy.displayName}` : ""}${pending}`);
+          }
+        } catch (e) {
+          if (!lines.length) throw e;
+          return err(`!${id} was only partly updated.\n${lines.join("\n")}\nThen it failed: ${e instanceof Error ? e.message : e}`);
+        }
+        return ok(`!${id} ${body["title"] ?? current.title}\n${lines.join("\n")}`);
       }
 
-      case "list_branches": {
-        const branches = await client.listBranches(str(args, "repo"));
-        if (branches.length === 0) return ok("No branches.");
-        return ok(
-          branches
-            .map((b) =>
-              b.isBaseVersion
-                ? `${b.name}  (default)`
-                : `${b.name}  ↑${b.aheadCount} ↓${b.behindCount}`,
-            )
-            .join("\n"),
-        );
-      }
-
-      // ── Repositories ────────────────────────────────────────────────────────
-      case "list_repos": {
-        const repos = await client.listRepositories();
-        if (repos.length === 0) return ok("No repositories found.");
-        return ok(
-          `${repos.length} repositor${repos.length === 1 ? "y" : "ies"}:\n\n` +
-          repos.map((r) => [
-            `${r.name}`,
-            `  ID:      ${r.id}`,
-            `  Branch:  ${r.defaultBranch?.replace("refs/heads/", "") ?? "—"}`,
-            `  Size:    ${r.size ? `${Math.round(r.size / 1024)} KB` : "—"}`,
-            `  URL:     ${r.remoteUrl}`,
-          ].join("\n")).join("\n\n"),
-        );
-      }
-
-      case "list_commits": {
-        const top = pageSize(opt<number>(args, "top") ?? 20);
-        const skip = Math.max(0, opt<number>(args, "skip") ?? 0);
-        const commits = await client.listCommits(
-          str(args, "repo"),
-          opt<string>(args, "branch"),
-          top,
-          skip,
-        );
-        if (commits.length === 0) return ok(skip > 0 ? "No more commits." : "No commits found.");
-        const body = commits.map((c) =>
-          `${c.commitId.slice(0, 8)}  ${c.author.date.slice(0, 10)}  ${c.author.name}\n  ${c.comment.split("\n")[0]}`
-        ).join("\n");
-        return ok(fmtOffsetPage(body, commits.length, skip, top));
-      }
-
-      case "get_file": {
-        const result = await client.getFileContent(
-          str(args, "repo"),
-          str(args, "path"),
-          opt<string>(args, "branch"),
-        );
-        if (result.isBinary) return ok(`[Binary file: ${result.path}]`);
-        const lines = result.content.split("\n");
-        const header = `// ${result.path}${result.commitId ? `  @ ${result.commitId.slice(0, 8)}` : ""}\n\n`;
-        // Cap at 500 lines to avoid flooding context
-        const body = lines.length > 500
-          ? lines.slice(0, 500).join("\n") + `\n\n... (${lines.length - 500} more lines — use a smaller file or specific range)`
-          : result.content;
-        return ok(header + body);
-      }
-
-      case "list_files": {
-        const files = await client.listFiles(
-          str(args, "repo"),
-          opt<string>(args, "path") ?? "/",
-          opt<string>(args, "branch"),
-        );
-        if (files.length === 0) return ok("Empty directory.");
-        const dirs = files.filter((f) => f.isFolder);
-        const srcs = files.filter((f) => !f.isFolder);
-        const fmt = (f: { path: string; isFolder: boolean; size?: number }) => {
-          const name = f.path.split("/").pop() ?? f.path;
-          return f.isFolder ? `📁 ${name}/` : `   ${name}${f.size ? `  (${Math.round(f.size / 1024) || "<1"} KB)` : ""}`;
-        };
-        return ok([...dirs, ...srcs].map(fmt).join("\n"));
-      }
-
-      // ── Pipelines ────────────────────────────────────────────────────────────
+      // ── Pipelines ──────────────────────────────────────────────────────────
       case "list_pipelines": {
         const pipelines = await client.listPipelines();
-        if (pipelines.length === 0) return ok("No pipelines found.");
-        return ok(
-          `${pipelines.length} pipeline(s):\n\n` +
-          pipelines.map((p) =>
-            `#${p.id}  ${p.name}${p.folder && p.folder !== "\\" ? `  [${p.folder}]` : ""}`
-          ).join("\n"),
-        );
+        return ok(pipelines.map((p) => `${p.id}  ${p.name}${p.folder && p.folder !== "\\" ? `  (${p.folder})` : ""}`).join("\n") || "No pipelines.");
       }
 
+      case "list_builds": {
+        const which = opt<string>(args, "pipeline");
+        const builds = await client.listBuilds({
+          pipelineId: which ? await client.resolvePipeline(which) : undefined,
+          branch: opt<string>(args, "branch"),
+          status: opt(args, "status"),
+          result: opt(args, "result"),
+          top: pageSize(opt<number>(args, "top") ?? 10),
+        });
+        return ok(builds.map((b) => {
+          const secs = b.startTime && b.finishTime ? Math.round((Date.parse(b.finishTime) - Date.parse(b.startTime)) / 1000) : null;
+          const took = secs == null ? b.status : secs < 90 ? `${secs}s` : `${Math.round(secs / 60)}m`;
+          return `${mark(b)} ${b.id}  ${b.definition.name} · ${br(b.sourceBranch)} · ${b.result ?? b.status} · ${took} · ${b.requestedFor?.displayName} · ${minute(b.startTime ?? b.queueTime)}`;
+        }).join("\n") || "No builds match.");
+      }
+
+      case "get_build":
+        return await getBuild(client, args);
+
       case "run_pipeline": {
-        const build = await client.queueBuild(
-          num(args, "pipelineId"),
+        const b = await client.queueBuild(
+          await client.resolvePipeline(str(args, "pipeline")),
           opt<string>(args, "branch"),
           opt<Record<string, string>>(args, "variables"),
         );
-        return ok([
-          `Pipeline triggered:`,
-          `  Build #${build.id}  ${build.buildNumber}`,
-          `  Pipeline: ${build.definition.name}`,
-          `  Branch:   ${build.sourceBranch.replace("refs/heads/", "")}`,
-          `  Status:   ${build.status}`,
-          `  URL:      ${build._links.web.href}`,
-        ].join("\n"));
+        return ok(`Started build ${b.id} of ${b.definition.name} on ${br(b.sourceBranch)}\n${b._links.web.href}`);
       }
 
-      case "get_build_logs": {
-        const buildId = num(args, "buildId");
-        const tail = opt<number>(args, "tail");
-        const cut = (text: string) => {
-          if (tail == null) return text;
-          const lines = text.split("\n");
-          return lines.length > tail ? `... (${lines.length - tail} lines above)\n${lines.slice(-tail).join("\n")}` : text;
-        };
-        const logId = opt<number>(args, "logId");
-        if (logId != null) return ok(cut(await client.getBuildLogContent(buildId, logId)));
+      case "cancel_build":
+        await client.cancelBuild(num(args, "id"));
+        return ok(`Asked build ${num(args, "id")} to stop.`);
 
-        const records = (await client.getBuildTimeline(buildId)).records ?? [];
-        const withLogs = records.filter((r) => r.log?.id != null);
-        const step = opt<string>(args, "step")?.toLowerCase();
-        const picked: typeof withLogs = step
-          ? withLogs.filter((r) => r.name.toLowerCase().includes(step))
-          : withLogs.filter((r) => r.result === "failed" && r.type === "Task");
-        // A job can fail with no failed task (timeout, agent loss): fall back to any failed record
-        if (!step && picked.length === 0) picked.push(...withLogs.filter((r) => r.result === "failed"));
-        if (step && picked.length === 0) {
-          return fail(`No step matching "${step}". Steps: ${withLogs.map((r) => r.name).join(", ")}`);
-        }
-        if (picked.length === 0) {
-          if (withLogs.length === 0) return ok("No logs available yet.");
-          return ok(
-            `Build #${buildId}: no failed steps. Step logs (pass logId or step):\n\n` +
-              withLogs
-                .sort((x, y) => (x.startTime ?? "").localeCompare(y.startTime ?? ""))
-                .map((r) => `  log ${r.log!.id}  [${r.type}/${r.result ?? r.state}] ${r.name}`)
-                .join("\n"),
-          );
-        }
-        const blocks = await Promise.all(
-          picked.map(async (r) => {
-            const issues = (r.issues ?? []).map((i) => `  ${i.type}: ${i.message}`).join("\n");
-            const text = await client.getBuildLogContent(buildId, r.log!.id);
-            return `## ${r.name}  [${r.result ?? r.state}]  log ${r.log!.id}${issues ? `\n${issues}` : ""}\n\n${cut(text)}`;
-          }),
-        );
-        return ok(blocks.join("\n\n"));
-      }
-
-      // ── Sprints ──────────────────────────────────────────────────────────────
-      case "get_sprint": {
-        const teams = await client.listTeams();
-        const teamName = opt<string>(args, "team") ?? teams[0]?.name;
-        if (!teamName) return ok("No teams found in this project.");
-        const [sprint, capacities] = await Promise.all([
-          client.getCurrentIteration(teamName),
-          client.listTeamCapacities(teamName).catch(() => []),
-        ]);
-        if (!sprint) return ok(`No active sprint for team "${teamName}".`);
-        const lines = [
-          `Sprint: ${sprint.name}`,
-          `Team:   ${teamName}`,
-          `Start:  ${sprint.attributes.startDate?.slice(0, 10) ?? "—"}`,
-          `End:    ${sprint.attributes.finishDate?.slice(0, 10) ?? "—"}`,
-        ];
-        if (capacities.length) {
-          lines.push("", "Capacity:");
-          for (const c of capacities) {
-            const total = c.activities.reduce((s, a) => s + a.capacityPerDay, 0);
-            lines.push(`  ${c.teamMember.displayName}  ${total}h/day`);
-          }
-        }
-        return ok(lines.join("\n"));
-      }
-
-      case "list_sprints": {
-        const teams = await client.listTeams();
-        const teamName = opt<string>(args, "team") ?? teams[0]?.name;
-        if (!teamName) return ok("No teams found in this project.");
-        const iterations = await client.listIterations(teamName);
-        if (iterations.length === 0) return ok("No sprints found.");
-        return ok(
-          `Sprints for "${teamName}" (${iterations.length}):\n\n` +
-          iterations.map((it) => {
-            const start = it.attributes.startDate?.slice(0, 10) ?? "—";
-            const end = it.attributes.finishDate?.slice(0, 10) ?? "—";
-            return `${it.name}  (${start} → ${end})`;
-          }).join("\n"),
-        );
-      }
-
-      // ── Backlog ────────────────────────────────────────────────────────────
-      case "get_backlog": {
-        const teams = await client.listTeams();
-        const teamName = opt<string>(args, "team") ?? teams[0]?.name;
-        if (!teamName) return ok("No teams found in this project.");
-        const top = pageSize(opt<number>(args, "top") ?? 20);
-        const skip = Math.max(0, opt<number>(args, "skip") ?? 0);
-        const all = await client.getBacklog(teamName, opt<string>(args, "level"));
-        if (all.length === 0) return ok("Backlog is empty.");
-        const page = all.slice(skip, skip + top);
-        const body = page
-          .map((b, i) => {
-            const rank = skip + i + 1;
-            const meta = [
-              b.assignedTo !== "Unassigned" ? `@${b.assignedTo}` : null,
-              b.storyPoints != null ? `${b.storyPoints}pts` : null,
-              b.priority != null ? `P${b.priority}` : null,
-            ].filter(Boolean).join(" · ");
-            return `${rank}. #${b.id} [${b.type}/${b.state}] ${b.title}${meta ? `  — ${meta}` : ""}`;
-          })
-          .join("\n");
-        const more = skip + page.length < all.length
-          ? `\n\n— ${all.length - skip - page.length} more. Call again with skip: ${skip + page.length}.`
-          : "";
-        return ok(`Backlog for "${teamName}" — ${all.length} item(s):\n\n${body}${more}`);
-      }
-
-      // ── Work item history ──────────────────────────────────────────────────
-      case "get_work_item_history": {
-        const top = opt<number>(args, "top") ?? 15;
-        const updates = await client.getWorkItemHistory(num(args, "id"));
-        // Most recent first, keep only revisions that actually changed a field.
-        const meaningful = updates
-          .filter((u) => Object.keys(u.fields).length > 0)
-          .reverse()
-          .slice(0, top);
-        if (meaningful.length === 0) return ok("No change history.");
-        const SKIP = new Set([
-          "System.Rev", "System.AuthorizedDate", "System.RevisedDate",
-          "System.ChangedDate", "System.Watermark", "System.AuthorizedAs",
-          "System.PersonId", "System.ChangedBy",
-        ]);
-        const short = (k: string) => k.split(".").pop() ?? k;
-        const val = (v: unknown) => {
-          if (v == null || v === "") return "—";
-          return typeof v === "object" && v && "displayName" in v
-            ? String((v as { displayName: string }).displayName)
-            : stripHtml(String(v));
-        };
-        const blocks = meaningful.map((u) => {
-          const who = u.revisedBy?.displayName ?? "—";
-          // revisedDate is when this revision was superseded (9999 for the latest); ChangedDate is when it happened
-          const changed = u.fields["System.ChangedDate"]?.newValue;
-          const when = String(changed ?? u.revisedDate ?? "—").slice(0, 16).replace("T", " ");
-          const changes = Object.entries(u.fields)
-            .filter(([k]) => !SKIP.has(k))
-            .map(([k, d]) => `  ${short(k)}: ${val(d.oldValue)} → ${val(d.newValue)}`);
-          return changes.length
-            ? `[${when}] ${who}\n${changes.join("\n")}`
-            : null;
-        }).filter(Boolean);
-        return ok(blocks.length ? blocks.join("\n\n") : "No field changes in recent history.");
-      }
-
-      // ── Teams & paths ──────────────────────────────────────────────────────
-      case "list_team_members": {
-        const teams = await client.listTeams();
-        const teamName = opt<string>(args, "team") ?? teams[0]?.name;
-        if (!teamName) return ok("No teams found in this project.");
-        const members = await client.getTeamMembers(teamName);
-        if (members.length === 0) return ok(`No members in team "${teamName}".`);
-        return ok(
-          `Team "${teamName}" — ${members.length} member(s):\n\n` +
-          members.map((m) =>
-            `${m.identity.displayName}${m.isTeamAdmin ? " (admin)" : ""}  <${m.identity.uniqueName}>`
-          ).join("\n"),
-        );
-      }
-
-      case "list_paths": {
-        const kind = str(args, "kind");
-        if (kind === "iteration") {
-          const paths = await client.listIterationPaths();
-          if (paths.length === 0) return ok("No iteration paths found.");
-          return ok(
-            `Iteration paths (${paths.length}):\n\n` +
-            paths.map((p) => {
-              const dates = p.startDate || p.finishDate
-                ? `  (${p.startDate?.slice(0, 10) ?? "?"} → ${p.finishDate?.slice(0, 10) ?? "?"})`
-                : "";
-              return `${p.path}${dates}`;
-            }).join("\n"),
-          );
-        }
-        const paths = await client.listAreaPaths();
-        if (paths.length === 0) return ok("No area paths found.");
-        return ok(`Area paths (${paths.length}):\n\n` + paths.map((p) => p.path).join("\n"));
-      }
-
-      case "get_board": {
-        const teams = await client.listTeams();
-        const teamName = opt<string>(args, "team") ?? teams[0]?.name;
-        if (!teamName) return ok("No teams found in this project.");
-        const boards = await client.listBoards(teamName);
-        if (boards.length === 0) return ok(`No boards for team "${teamName}".`);
-        const wanted = opt<string>(args, "board");
-        const board = wanted
-          ? boards.find((b) => b.name.toLowerCase() === wanted.toLowerCase() || b.id === wanted) ?? boards[0]!
-          : boards[0]!;
-        const detail = await client.getBoard(teamName, board.id);
-        return ok(
-          `Board "${detail.name}" (team ${teamName}):\n\n` +
-          detail.columns.map((c) => {
-            const states = Object.entries(c.stateMappings).map(([wit, st]) => `${wit}→${st}`).join(", ");
-            const limit = c.itemLimit > 0 ? `  [WIP ${c.itemLimit}]` : "";
-            return `│ ${c.name}${limit}${states ? `\n│   ${states}` : ""}`;
-          }).join("\n"),
-        );
-      }
-
-      // ── Build timeline & cancel ──────────────────────────────────────────────
-      case "get_build_timeline": {
-        const timeline = await client.getBuildTimeline(num(args, "buildId"));
-        const records = timeline.records ?? [];
-        if (records.length === 0) return ok("No timeline available (build may not have started).");
-        const icon = (r: { state: string; result: string | null }) =>
-          r.result === "succeeded" ? "✅"
-          : r.result === "failed" ? "❌"
-          : r.result === "canceled" ? "⏹"
-          : r.state === "inProgress" ? "🔄"
-          : "○";
-        // Sort by type depth (Stage → Phase → Job → Task) then start time.
-        const order: Record<string, number> = { Stage: 0, Phase: 1, Job: 2, Task: 3 };
-        const sorted = [...records].sort((a, b) =>
-          (order[a.type] ?? 9) - (order[b.type] ?? 9) ||
-          (a.startTime ?? "").localeCompare(b.startTime ?? ""),
-        );
-        const lines = sorted.map((r) => {
-          const dur = r.startTime && r.finishTime
-            ? `${Math.round((new Date(r.finishTime).getTime() - new Date(r.startTime).getTime()) / 1000)}s`
-            : "";
-          const issues = [
-            r.errorCount ? `${r.errorCount} err` : null,
-            r.warningCount ? `${r.warningCount} warn` : null,
-          ].filter(Boolean).join(", ");
-          const indent = "  ".repeat(order[r.type] ?? 0);
-          return `${icon(r)} ${indent}${r.name}${dur ? `  (${dur})` : ""}${issues ? `  [${issues}]` : ""}`;
-        });
-        const failed = sorted.filter((r) => r.result === "failed");
-        const header = failed.length
-          ? `Build #${num(args, "buildId")} — ${failed.length} failed step(s): ${failed.map((f) => f.name).join(", ")}\n\n`
-          : `Build #${num(args, "buildId")} timeline:\n\n`;
-        return ok(header + lines.join("\n"));
-      }
-
-      case "cancel_build": {
-        await client.cancelBuild(num(args, "buildId"));
-        return ok(`Build #${num(args, "buildId")} cancellation requested.`);
-      }
-
-      // ── Releases ─────────────────────────────────────────────────────────────
       case "list_releases": {
         const releases = await client.listReleases({
           definitionId: opt<number>(args, "definitionId"),
-          status: opt<"draft" | "active" | "abandoned">(args, "status"),
-          top: opt<number>(args, "top") ?? 10,
+          status: opt(args, "status"),
+          top: pageSize(opt<number>(args, "top") ?? 10),
         });
-        if (releases.length === 0) return ok("No releases found.");
-        return ok(
-          releases.map((r) => {
-            const envs = r.environments.map((e) => {
-              const i = e.status === "succeeded" ? "✅"
-                : e.status === "failed" || e.status === "rejected" ? "❌"
-                : e.status === "inProgress" ? "🔄"
-                : e.status === "notStarted" ? "○"
-                : "·";
-              return `${i} ${e.name}`;
-            }).join("  ");
-            return [
-              `#${r.id} ${r.name} [${r.status}]`,
-              `  Def:  ${r.releaseDefinition.name}`,
-              `  By:   ${r.createdBy.displayName} · ${r.createdOn.slice(0, 10)}`,
-              `  Envs: ${envs || "—"}`,
-              `  URL:  ${r._links.web.href}`,
-            ].join("\n");
-          }).join("\n\n"),
-        );
+        return ok(releases.map((r) =>
+          `${r.id} ${r.name} [${r.status}] ${r.releaseDefinition.name} · ${r.createdBy.displayName} · ${day(r.createdOn)}\n  ${r.environments.map((e) => `${e.name}: ${e.status}`).join(", ") || "no environments"}`,
+        ).join("\n") || "No releases.");
       }
 
       case "create_release": {
-        const r = await client.createRelease(
-          num(args, "definitionId"),
-          opt<string>(args, "description"),
-        );
-        return ok([
-          `Release created:`,
-          `  #${r.id}  ${r.name}`,
-          `  Definition: ${r.releaseDefinition.name}`,
-          `  Status:     ${r.status}`,
-          `  URL:        ${r._links.web.href}`,
-        ].join("\n"));
+        const r = await client.createRelease(num(args, "definitionId"), opt<string>(args, "description"));
+        return ok(`Created release ${r.id} ${r.name} from ${r.releaseDefinition.name}\n${r._links.web.href}`);
       }
 
       default:
-        return { content: [{ type: "text", text: `Unknown tool: ${name}` }], isError: true };
+        return err(`Unknown tool: ${name}`);
     }
   } catch (e) {
     return fail(e);
