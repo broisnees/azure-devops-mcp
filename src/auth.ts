@@ -1,17 +1,21 @@
 // ─── Auth management ─────────────────────────────────────────────────────────
 // PAT: ask org + PAT, validate, list projects → user picks
 // OAuth: browser auth-code + PKCE, list orgs → user picks org, list projects → user picks
+//        One sign-in covers Azure DevOps and Teams: the refresh token is not tied to a
+//        resource, so it is exchanged for a DevOps token and a Microsoft Graph token.
 // Token stored at ~/.azure-mcp-auth.json (mode 0600)
 
-import { readFile, writeFile, unlink } from "node:fs/promises";
+import { readFile, writeFile, unlink, rename } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { spawn } from "node:child_process";
 import { randomBytes, createHash } from "node:crypto";
+import { homedir, release } from "node:os";
 import { join } from "node:path";
 import * as readline from "node:readline/promises";
+import { send } from "./http.ts";
 
-const AUTH_FILE = join(process.env["HOME"] ?? "~", ".azure-mcp-auth.json");
+const authFile = () => join(process.env["HOME"] ?? homedir(), ".azure-mcp-auth.json");
 
 // Bundled Azure AD app — registered by the azure-board-mcp project.
 // Multitenant public client: any Azure AD work account can sign in.
@@ -24,8 +28,38 @@ const ADO_RESOURCE = "499b84ac-1321-427f-aa17-267ca6975798";
 // .default requests all delegated permissions the app has been granted on this resource.
 // More reliable than listing specific vso.* scopes — Azure accepts it as long as the app
 // has any Azure DevOps permission (user_impersonation) in its registration.
-const ADO_SCOPES_FULL = [`${ADO_RESOURCE}/.default`];
-const ADO_SCOPES_READONLY = [`${ADO_RESOURCE}/.default`];
+const ADO_SCOPE = `${ADO_RESOURCE}/.default`;
+// Same idea for Graph: whatever is assigned to the app in the portal is what I get.
+const GRAPH_SCOPE = "https://graph.microsoft.com/.default";
+
+/** Graph permissions the Teams tools use. Any one name in a row satisfies that row. */
+const TEAMS_READ_SCOPES = [
+  ["User.Read", "User.Read.All", "User.ReadWrite"],
+  ["User.ReadBasic.All", "User.Read.All", "Directory.Read.All"],
+  ["Team.ReadBasic.All", "TeamSettings.Read.All", "TeamSettings.ReadWrite.All"],
+  ["Channel.ReadBasic.All", "ChannelSettings.Read.All", "ChannelSettings.ReadWrite.All"],
+  ["ChannelMessage.Read.All"],
+  ["TeamMember.Read.All", "TeamMember.ReadWrite.All"],
+  ["Chat.Read", "Chat.ReadWrite"],
+];
+const TEAMS_WRITE_SCOPES = [
+  ["ChannelMessage.Send"],
+  ["ChannelMessage.ReadWrite"],
+  ["Chat.ReadWrite"],
+  ["Files.ReadWrite.All"],
+];
+
+/** Permissions the Teams tools need that were not granted. */
+export function missingTeamsScopes(granted: string[], readOnly = false): string[] {
+  const have = new Set(granted.map((s) => s.toLowerCase()));
+  return [...TEAMS_READ_SCOPES, ...(readOnly ? [] : TEAMS_WRITE_SCOPES)]
+    .filter((names) => !names.some((n) => have.has(n.toLowerCase())))
+    .map((names) => names[0]!);
+}
+
+/** True once at least one chat or channel message permission is granted. */
+const hasTeamsAccess = (granted: string[]) =>
+  granted.some((s) => /^(Chat|ChannelMessage)\./i.test(s));
 
 // ═════════════════════════════════════════════════════════════════════════════
 
@@ -36,11 +70,19 @@ export interface StoredAuth {
   token: string;
   expiresAt?: number;
   displayName?: string;
+  // OAuth only
+  signInId?: string;        // tells this sign-in apart from a later one in the same file
+  refreshToken?: string;
+  clientId?: string;
+  tenantId?: string;
+  readOnly?: boolean;       // signed in with --read-only: Teams write tools stay hidden
+  teamsScopes?: string[];   // Graph permissions granted at sign-in; absent = Teams is off
+  graph?: { token: string; expiresAt: number }; // shared so a new session skips a renewal
 }
 
 // ── Load ──────────────────────────────────────────────────────────────────────
 
-export async function loadAuth(): Promise<StoredAuth | null> {
+function envAuth(): StoredAuth | null {
   if (process.env["AZURE_PAT"] && process.env["AZURE_ORG"] && process.env["AZURE_PROJECT"]) {
     return {
       type: "pat",
@@ -57,15 +99,28 @@ export async function loadAuth(): Promise<StoredAuth | null> {
       token: process.env["AUTH_TOKEN"],
     };
   }
+  return null;
+}
+
+async function readStored(): Promise<StoredAuth | null> {
   try {
-    const raw = await readFile(AUTH_FILE, "utf8");
-    return JSON.parse(raw) as StoredAuth;
+    return JSON.parse(await readFile(authFile(), "utf8")) as StoredAuth;
   } catch {
     return null;
   }
 }
 
+export async function loadAuth(): Promise<StoredAuth | null> {
+  return envAuth() ?? (await readStored());
+}
+
 async function save(auth: StoredAuth): Promise<void> {
+  // Write then rename: several MCP processes share this file, none should read half of it
+  const tmp = `${authFile()}.${process.pid}.tmp`;
+  await writeFile(tmp, JSON.stringify(auth, null, 2), { mode: 0o600 });
+  await rename(tmp, authFile());
+}
+
   await writeFile(AUTH_FILE, JSON.stringify(auth, null, 2), { mode: 0o600 });
 }
 
