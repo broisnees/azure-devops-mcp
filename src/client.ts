@@ -1139,7 +1139,7 @@ export class AzureDevOpsClient {
   // ═══════════════════════════════════════════════════════════════════════════
 
   async listRepositories(): Promise<Repository[]> {
-    return this.cache.getOrFetch(`repos:${this.cfg.project}`, TTL.REPOS, async () => {
+    return this.cache.getOrFetch(`repos:${this.cfg.project}`, TTL.SPRINT, async () => {
       const res = await this.get<{ value: Repository[] }>(
         this.apis("git/repositories?api-version=7.1"),
       );
@@ -1147,17 +1147,25 @@ export class AzureDevOpsClient {
     });
   }
 
-  async getRepository(repoId: string): Promise<Repository> {
-    return this.get<Repository>(
-      this.apis(`git/repositories/${repoId}?api-version=7.1`),
-    );
+  /** Repo by name or ID, forgiving about case. Optional when the project has only one. */
+  async resolveRepo(name?: string): Promise<Repository> {
+    const repos = await this.listRepositories();
+    if (!name) {
+      if (repos.length === 1) return repos[0]!;
+      throw new Error(`Pass repo. Available: ${repos.map((r) => r.name).join(", ") || "none"}`);
+    }
+    return repos.find((r) => r.id === name) ?? pick("repos", repos, (r) => r.name, name);
   }
 
+  /** Default branch first, then the most recently committed. */
   async listBranches(repoId: string): Promise<Branch[]> {
-    const res = await this.get<{ value: Branch[] }>(
-      this.apis(`git/repositories/${repoId}/stats/branches?api-version=7.1`),
-    );
-    return res.value;
+    return this.cache.getOrFetch(`branches:${repoId}`, TTL.LIVE, async () => {
+      const { value } = await this.get<{ value: Branch[] }>(
+        this.apis(`git/repositories/${enc(repoId)}/stats/branches?api-version=7.1`),
+      );
+      const at = (b: Branch) => b.commit?.committer?.date ?? "";
+      return value.sort((a, b) => Number(b.isBaseVersion) - Number(a.isBaseVersion) || at(b).localeCompare(at(a)));
+    });
   }
 
   async listCommits(
@@ -1171,35 +1179,43 @@ export class AzureDevOpsClient {
       "searchCriteria.$top": String(top),
     });
     if (skip > 0) p.set("searchCriteria.$skip", String(skip));
-    if (branch) p.set("searchCriteria.itemVersion.version", branch);
+    if (branch) {
+      p.set("searchCriteria.itemVersion.version", branch);
+      if (isSha(branch)) p.set("searchCriteria.itemVersion.versionType", "commit");
+    }
     const res = await this.get<{ value: GitCommit[] }>(
-      this.apis(`git/repositories/${repoId}/commits?${p.toString()}`),
+      this.apis(`git/repositories/${enc(repoId)}/commits?${p.toString()}`),
     );
     return res.value;
   }
 
-  async listPullRequests(
-    repoId: string,
-    status: "active" | "completed" | "abandoned" | "all" = "active",
-    top = 20,
-    skip = 0,
-  ): Promise<PullRequest[]> {
+  /** PRs in one repo, or across the project when `repoId` is left out. */
+  async listPullRequests(opts: {
+    repoId?: string; status: string; top: number; skip: number;
+    creatorId?: string; reviewerId?: string; targetBranch?: string;
+  }): Promise<PullRequest[]> {
     const p = new URLSearchParams({
       "api-version": "7.1",
-      "searchCriteria.status": status,
-      "$top": String(top),
+      "searchCriteria.status": opts.status,
+      "$top": String(opts.top),
+      "$skip": String(opts.skip),
     });
-    if (skip > 0) p.set("$skip", String(skip));
-    const res = await this.get<{ value: PullRequest[] }>(
-      this.apis(`git/repositories/${repoId}/pullrequests?${p.toString()}`),
-    );
-    return res.value;
+    if (opts.creatorId) p.set("searchCriteria.creatorId", opts.creatorId);
+    if (opts.reviewerId) p.set("searchCriteria.reviewerId", opts.reviewerId);
+    if (opts.targetBranch) p.set("searchCriteria.targetRefName", withRefsHeads(opts.targetBranch));
+    const scope = opts.repoId ? `git/repositories/${enc(opts.repoId)}/pullrequests` : "git/pullrequests";
+    return (await this.get<{ value: PullRequest[] }>(this.apis(`${scope}?${p}`))).value;
   }
 
-  async getPullRequest(repoId: string, prId: number): Promise<PullRequest> {
-    return this.get<PullRequest>(
-      this.apis(`git/repositories/${repoId}/pullrequests/${prId}?api-version=7.1`),
-    );
+  /** PR IDs are unique in the organization, so the repo is never needed to find one. */
+  async getPullRequest(prId: number): Promise<PullRequest> {
+    const pr = await this.get<PullRequest>(this.apis(`git/pullrequests/${prId}?api-version=7.1`));
+    this.cache.set(`pr-repo:${prId}`, TTL.STABLE, pr.repository!.id);
+    return pr;
+  }
+
+  async repoOfPullRequest(prId: number): Promise<string> {
+    return this.cache.getOrFetch(`pr-repo:${prId}`, TTL.STABLE, async () => (await this.getPullRequest(prId)).repository!.id);
   }
 
   async createPullRequest(opts: {
@@ -1214,13 +1230,13 @@ export class AzureDevOpsClient {
   }): Promise<PullRequest> {
     const body: Record<string, unknown> = {
       title: opts.title,
-      sourceRefName: opts.sourceBranch.startsWith("refs/") ? opts.sourceBranch : `refs/heads/${opts.sourceBranch}`,
-      targetRefName: opts.targetBranch.startsWith("refs/") ? opts.targetBranch : `refs/heads/${opts.targetBranch}`,
+      sourceRefName: withRefsHeads(opts.sourceBranch),
+      targetRefName: withRefsHeads(opts.targetBranch),
       isDraft: opts.isDraft ?? false,
     };
     if (opts.description) body["description"] = opts.description;
     if (opts.reviewers?.length) {
-      const ids = await Promise.all(opts.reviewers.map((r) => this.resolveIdentityId(r)));
+      const ids = await Promise.all(opts.reviewers.map((r) => this.resolvePerson(r)));
       body["reviewers"] = ids.map((id) => ({ id }));
     }
     if (opts.workItemIds?.length) {
@@ -1230,7 +1246,7 @@ export class AzureDevOpsClient {
       }));
     }
     return this.post<PullRequest>(
-      this.apis(`git/repositories/${opts.repoId}/pullrequests?api-version=7.1`),
+      this.apis(`git/repositories/${enc(opts.repoId)}/pullrequests?api-version=7.1`),
       body,
     );
   }
@@ -1238,30 +1254,42 @@ export class AzureDevOpsClient {
   /** Resolve an email, UPN or display name to an Azure DevOps identity ID. Passes GUIDs through. */
   async resolveIdentityId(who: string): Promise<string> {
     if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(who)) return who;
-    return this.cache.getOrFetch(`identity:${who.toLowerCase()}`, TTL.USER, async () => {
+    return this.cache.getOrFetch(`identity:${who.toLowerCase()}`, TTL.STABLE, async () => {
       const p = new URLSearchParams({
         searchFilter: "General",
         filterValue: who,
         queryMembership: "None",
         "api-version": "7.1",
       });
-      const res = await this.get<{ value: Array<{ id: string }> }>(
-        `https://vssps.dev.azure.com/${this.cfg.org}/_apis/identities?${p}`,
+      type Identity = { id: string; providerDisplayName?: string; properties?: Record<string, { $value?: string }> };
+      const res = await this.get<{ value: Identity[] }>(
+        `https://vssps.dev.azure.com/${enc(this.cfg.org)}/_apis/identities?${p}`,
       );
-      const id = res.value[0]?.id;
-      if (!id) throw new Error(`No Azure DevOps identity found for "${who}"`);
-      return id;
+      const names = (i: Identity) => [i.providerDisplayName, i.properties?.["Account"]?.$value, i.properties?.["Mail"]?.$value];
+      const want = who.toLowerCase();
+      const exact = res.value.filter((i) => names(i).some((n) => n?.toLowerCase() === want));
+      const found = exact.length ? exact : res.value;
+      if (!found[0]) throw new Error(`No one in Azure DevOps matches "${who}"`);
+      // Guessing here would add the wrong person
+      if (found.length > 1) {
+        throw new Error(`Several people match "${who}": ${found.map((i) => names(i).filter(Boolean).slice(0, 2).join(" ")).join(", ")}. Use the email.`);
+      }
+      return found[0].id;
     });
   }
 
-  /** Identity ID of the authenticated user (PAT or OAuth). */
-  async getMyIdentityId(): Promise<string> {
-    return this.cache.getOrFetch("me-identity", TTL.USER, async () => {
-      const res = await this.get<{ authenticatedUser: { id: string } }>(
-        `${this.base}/_apis/connectionData`,
-      );
-      return res.authenticatedUser.id;
+  /** The signed-in user. */
+  async getMe(): Promise<{ id: string; name: string; email?: string }> {
+    return this.cache.getOrFetch("me", TTL.STABLE, async () => {
+      const { authenticatedUser: u } = await this.get<{
+        authenticatedUser: { id: string; providerDisplayName?: string; properties?: { Account?: { $value?: string } } };
+      }>(`${this.base}/_apis/connectionData`);
+      return { id: u.id, name: u.providerDisplayName ?? u.id, email: u.properties?.Account?.$value };
     });
+  }
+
+  async resolvePerson(who: string): Promise<string> {
+    return who.toLowerCase() === "me" ? (await this.getMe()).id : this.resolveIdentityId(who);
   }
 
   async updatePullRequest(
@@ -1270,42 +1298,38 @@ export class AzureDevOpsClient {
     body: Record<string, unknown>,
   ): Promise<PullRequest> {
     return this.patch<PullRequest>(
-      this.apis(`git/repositories/${repoId}/pullrequests/${prId}?api-version=7.1`),
+      this.apis(`git/repositories/${enc(repoId)}/pullrequests/${prId}?api-version=7.1`),
       body,
     );
   }
 
   async setPullRequestVote(repoId: string, prId: number, vote: number): Promise<void> {
-    const me = await this.getMyIdentityId();
+    const me = (await this.getMe()).id;
     await this.put(
-      this.apis(`git/repositories/${repoId}/pullrequests/${prId}/reviewers/${me}?api-version=7.1`),
+      this.apis(`git/repositories/${enc(repoId)}/pullrequests/${prId}/reviewers/${me}?api-version=7.1`),
       { vote },
     );
   }
 
+  /** `vote` is what they already voted: sending 0 would wipe an approval. */
   async addPullRequestReviewer(
-    repoId: string,
-    prId: number,
-    who: string,
-    isRequired = false,
+    repoId: string, prId: number, personId: string, isRequired = false, vote = 0,
   ): Promise<{ displayName: string }> {
-    const id = await this.resolveIdentityId(who);
     return this.put<{ displayName: string }>(
-      this.apis(`git/repositories/${repoId}/pullrequests/${prId}/reviewers/${id}?api-version=7.1`),
-      { vote: 0, isRequired },
+      this.apis(`git/repositories/${enc(repoId)}/pullrequests/${prId}/reviewers/${personId}?api-version=7.1`),
+      { vote, isRequired },
     );
   }
 
-  async removePullRequestReviewer(repoId: string, prId: number, who: string): Promise<void> {
-    const id = await this.resolveIdentityId(who);
+  async removePullRequestReviewer(repoId: string, prId: number, personId: string): Promise<void> {
     await this.del(
-      this.apis(`git/repositories/${repoId}/pullrequests/${prId}/reviewers/${id}?api-version=7.1`),
+      this.apis(`git/repositories/${enc(repoId)}/pullrequests/${prId}/reviewers/${personId}?api-version=7.1`),
     );
   }
 
   async listPullRequestThreads(repoId: string, prId: number): Promise<PullRequestThread[]> {
     const res = await this.get<{ value: PullRequestThread[] }>(
-      this.apis(`git/repositories/${repoId}/pullrequests/${prId}/threads?api-version=7.1`),
+      this.apis(`git/repositories/${enc(repoId)}/pullrequests/${prId}/threads?api-version=7.1`),
     );
     return res.value;
   }
@@ -1330,7 +1354,7 @@ export class AzureDevOpsClient {
       };
     }
     return this.post<PullRequestThread>(
-      this.apis(`git/repositories/${repoId}/pullrequests/${prId}/threads?api-version=7.1`),
+      this.apis(`git/repositories/${enc(repoId)}/pullrequests/${prId}/threads?api-version=7.1`),
       body,
     );
   }
@@ -1343,7 +1367,7 @@ export class AzureDevOpsClient {
   ): Promise<PullRequestComment> {
     return this.post<PullRequestComment>(
       this.apis(
-        `git/repositories/${repoId}/pullrequests/${prId}/threads/${threadId}/comments?api-version=7.1`,
+        `git/repositories/${enc(repoId)}/pullrequests/${prId}/threads/${threadId}/comments?api-version=7.1`,
       ),
       { parentCommentId: 1, content: text, commentType: 1 },
     );
@@ -1357,78 +1381,76 @@ export class AzureDevOpsClient {
   ): Promise<void> {
     await this.patch(
       this.apis(
-        `git/repositories/${repoId}/pullrequests/${prId}/threads/${threadId}?api-version=7.1`,
+        `git/repositories/${enc(repoId)}/pullrequests/${prId}/threads/${threadId}?api-version=7.1`,
       ),
       { status },
     );
   }
 
-  async listPullRequestChanges(repoId: string, prId: number): Promise<PullRequestChange[]> {
-    const iters = await this.get<{ value: Array<{ id: number }> }>(
-      this.apis(`git/repositories/${repoId}/pullrequests/${prId}/iterations?api-version=7.1`),
-    );
+  /** Changed files, with the two commits to compare them at. */
+  async listPullRequestChanges(repoId: string, prId: number): Promise<{ files: PullRequestChange[]; base: string; head: string }> {
+    const path = `git/repositories/${enc(repoId)}/pullrequests/${prId}/iterations`;
+    const iters = await this.get<{
+      value: Array<{ id: number; sourceRefCommit: { commitId: string }; commonRefCommit: { commitId: string } }>;
+    }>(this.apis(`${path}?api-version=7.1`));
     const last = iters.value.at(-1);
-    if (!last) return [];
-    const changes: PullRequestChange[] = [];
-    let skip = 0;
-    // The changes endpoint pages at 100 entries per call
-    for (;;) {
-      const res = await this.get<{ changeEntries: PullRequestChange[] }>(
-        this.apis(
-          `git/repositories/${repoId}/pullrequests/${prId}/iterations/${last.id}/changes?$top=100&$skip=${skip}&api-version=7.1`,
-        ),
-      );
-      changes.push(...res.changeEntries);
-      if (res.changeEntries.length < 100) break;
-      skip += 100;
-    }
-    return changes;
+    if (!last) return { files: [], base: "", head: "" };
+    // An iteration is a finished push, so its file list never changes
+    const files = await this.cache.getOrFetch(`pr-files:${prId}:${last.id}`, TTL.FIXED, async () => {
+      const all: PullRequestChange[] = [];
+      let skip: number | undefined = 0;
+      do {
+        const res: { changeEntries: PullRequestChange[]; nextSkip?: number } = await this.get(
+          this.apis(`${path}/${last.id}/changes?$top=2000&$skip=${skip}&api-version=7.1`),
+        );
+        all.push(...res.changeEntries);
+        skip = res.nextSkip;
+      } while (skip);
+      return all;
+    });
+    return {
+      // A rename also lists the old path as deleted
+      files: files.filter((c) => c.item?.path && !c.item.isFolder && !/sourceRename/i.test(c.changeType)),
+      base: last.commonRefCommit.commitId,
+      head: last.sourceRefCommit.commitId,
+    };
   }
 
   async listPullRequestWorkItems(repoId: string, prId: number): Promise<number[]> {
     const res = await this.get<{ value: Array<{ id: string }> }>(
-      this.apis(`git/repositories/${repoId}/pullrequests/${prId}/workitems?api-version=7.1`),
+      this.apis(`git/repositories/${enc(repoId)}/pullrequests/${prId}/workitems?api-version=7.1`),
     );
     return res.value.map((w) => Number(w.id));
   }
 
-  async getFileContent(
-    repoId: string,
-    path: string,
-    branch?: string,
-  ): Promise<{ content: string; isBinary: boolean; path: string; commitId: string }> {
-    const p = new URLSearchParams({
-      path,
-      "api-version": "7.1",
-      "$format": "text",
+  /**
+   * File text at a branch or commit, or null when it is binary. Asked for as JSON because
+   * Azure DevOps compresses that, and not raw files (5 times faster for a 200 KB file).
+   */
+  async getFileContent(repoId: string, path: string, ref?: string): Promise<string | null> {
+    return this.cache.getOrFetch(`file:${repoId}:${ref ?? ""}:${path}`, ref && isSha(ref) ? TTL.FIXED : TTL.LIVE, async () => {
+      const p = new URLSearchParams({
+        path, includeContent: "true", includeContentMetadata: "true", $format: "json", "api-version": "7.1", ...version(ref),
+      });
+      const f = await this.get<{ content?: string; contentMetadata?: { isBinary?: boolean } }>(
+        this.apis(`git/repositories/${enc(repoId)}/items?${p}`),
+      );
+      const text = f.content ?? "";
+      // Same test git uses: a NUL near the start means binary
+      return f.contentMetadata?.isBinary || text.slice(0, 8000).includes("\0") ? null : text.replace(/^\uFEFF/, "");
     });
-    if (branch) p.set("versionDescriptor.version", branch);
-    const res = await this.request(this.apis(`git/repositories/${repoId}/items?${p}`), {
-      headers: { ...this.headers, Accept: "text/plain" },
-    });
-    if (!res.ok) throw new Error(`GET file "${path}" → ${res.status}: ${await res.text()}`);
-    const commitId = res.headers.get("x-ms-gitcommitid") ?? "";
-    const contentType = res.headers.get("content-type") ?? "";
-    const isBinary = !contentType.includes("text") && !path.match(/\.(ts|tsx|js|jsx|json|md|yml|yaml|css|html|xml|sh|py|go|rs|rb|java|cs|cpp|c|h|txt|env|gitignore|dockerfile)$/i);
-    const content = isBinary ? "[binary file — cannot display]" : await res.text();
-    return { content, isBinary, path, commitId };
   }
 
+  /** Entries under a path. For a file, the one entry is the file itself. */
   async listFiles(
-    repoId: string,
-    path = "/",
-    branch?: string,
-  ): Promise<Array<{ path: string; isFolder: boolean; size?: number }>> {
+    repoId: string, path: string, ref?: string, recursive = false,
+  ): Promise<Array<{ path: string; isFolder?: boolean }>> {
     const p = new URLSearchParams({
-      scopePath: path,
-      recursionLevel: "oneLevel",
-      "api-version": "7.1",
+      scopePath: path, recursionLevel: recursive ? "full" : "oneLevel", "api-version": "7.1", ...version(ref),
     });
-    if (branch) p.set("versionDescriptor.version", branch);
-    const res = await this.get<{
-      value: Array<{ path: string; isFolder: boolean; size?: number }>;
-    }>(this.apis(`git/repositories/${repoId}/items?${p}`));
-    return res.value.filter((f) => f.path !== path);
+    return (await this.get<{ value: Array<{ path: string; isFolder?: boolean }> }>(
+      this.apis(`git/repositories/${enc(repoId)}/items?${p}`),
+    )).value;
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
