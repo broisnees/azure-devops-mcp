@@ -1,49 +1,68 @@
 // ─── In-process TTL cache ─────────────────────────────────────────────────────
-// Keeps user identity, sprint, teams, and path lookups in memory so the AI
-// doesn't hammer the API on every message.
+// Things that rarely change are kept for long, things people edit only briefly.
 
-interface Entry<T> {
-  data: T;
-  fetchedAt: number;
-  ttlMs: number;
-}
+interface Entry { data: unknown; expires: number; size: number }
 
+const S = 1000, M = 60 * S, H = 60 * M;
 export const TTL = {
-  USER: 60 * 60_000,     // 1 h
-  PROJECT: 60 * 60_000,  // 1 h
-  TEAMS: 30 * 60_000,    // 30 m
-  SPRINT: 5 * 60_000,    // 5 m
-  PATHS: 60 * 60_000,    // 1 h
-  REPOS: 5 * 60_000,     // 5 m  — repo list rarely changes
-  ITERS: 15 * 60_000,    // 15 m — sprint list rarely changes
-  WI: 2 * 60_000,        // 2 m  — individual work item
-  WI_LIST: 60_000,       // 1 m  — query results
+  LIVE: 30 * S,   // work items, query results, files on a branch: others can change them
+  SPRINT: 5 * M,  // current sprint, repos, pipelines, Teams channels
+  SETUP: 30 * M,  // teams, boards, sprint lists, paths
+  STABLE: H,      // people, project settings
+  FIXED: 24 * H,  // content at a commit, logs of a finished build: can never change
 } as const;
 
+const MAX_ENTRIES = 1000;
+const MAX_TEXT = 40_000_000; // characters of cached file and log text
+
 export class Cache {
-  private store = new Map<string, Entry<unknown>>();
+  private store = new Map<string, Entry>(); // oldest use first
+  private pending = new Map<string, Promise<unknown>>();
+  private text = 0;
 
-  /** Return cached value if fresh, otherwise call fetcher, store, and return. */
-  async getOrFetch<T>(key: string, ttlMs: number, fetcher: () => Promise<T>): Promise<T> {
-    const e = this.store.get(key);
-    if (e && Date.now() - e.fetchedAt < e.ttlMs) return e.data as T;
-    const data = await fetcher();
-    this.store.set(key, { data, fetchedAt: Date.now(), ttlMs });
-    return data;
-  }
-
-  /** Peek without fetching. Returns undefined if absent or expired. */
-  peek<T>(key: string): T | undefined {
-    const e = this.store.get(key);
-    if (e && Date.now() - e.fetchedAt < e.ttlMs) return e.data as T;
-    return undefined;
-  }
-
-  /** Drop one key or all keys with a given prefix. */
-  invalidate(keyOrPrefix?: string): void {
-    if (!keyOrPrefix) { this.store.clear(); return; }
-    for (const k of this.store.keys()) {
-      if (k === keyOrPrefix || k.startsWith(`${keyOrPrefix}:`)) this.store.delete(k);
+  /** Cached value if fresh. Otherwise fetch it, once for callers that ask at the same time. */
+  getOrFetch<T>(key: string, ttlMs: number, fetcher: () => Promise<T>): Promise<T> {
+    const hit = this.store.get(key);
+    if (hit && hit.expires > Date.now()) {
+      this.store.delete(key); // re-insert as most recently used
+      this.store.set(key, hit);
+      return Promise.resolve(hit.data as T);
     }
+    const running = this.pending.get(key);
+    if (running) return running as Promise<T>;
+
+    const p: Promise<T> = fetcher().then(
+      (data) => {
+        // Invalidated while loading means this may predate a write, so it is not kept
+        if (this.pending.get(key) === p) { this.pending.delete(key); this.set(key, ttlMs, data); }
+        return data;
+      },
+      (e) => { if (this.pending.get(key) === p) this.pending.delete(key); throw e; },
+    );
+    this.pending.set(key, p);
+    return p;
+  }
+
+  set(key: string, ttlMs: number, data: unknown): void {
+    this.drop(key);
+    const size = typeof data === "string" ? data.length : 0;
+    this.store.set(key, { data, expires: Date.now() + ttlMs, size });
+    this.text += size;
+    for (const oldest of this.store.keys()) {
+      if (this.store.size <= MAX_ENTRIES && this.text <= MAX_TEXT) break;
+      this.drop(oldest);
+    }
+  }
+
+  /** Drop one key and every key under it ("wi" also drops "wi:42"), or everything. */
+  invalidate(prefix?: string): void {
+    const match = (k: string) => prefix === undefined || k === prefix || k.startsWith(`${prefix}:`);
+    for (const k of [...this.store.keys()]) if (match(k)) this.drop(k);
+    for (const k of [...this.pending.keys()]) if (match(k)) this.pending.delete(k);
+  }
+
+  private drop(key: string): void {
+    this.text -= this.store.get(key)?.size ?? 0;
+    this.store.delete(key);
   }
 }
