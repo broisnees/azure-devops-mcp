@@ -1001,7 +1001,7 @@ export class AzureDevOpsClient {
 
   async listTeams(): Promise<Team[]> {
     const project = this.requireProject();
-    return this.cache.getOrFetch(`teams:${project}`, TTL.TEAMS, async () => {
+    return this.cache.getOrFetch(`teams:${project}`, TTL.SETUP, async () => {
       const res = await this.get<{ value: Team[] }>(
         `${this.base}/_apis/projects/${encodeURIComponent(project)}/teams?api-version=7.1`,
       );
@@ -1009,13 +1009,20 @@ export class AzureDevOpsClient {
     });
   }
 
+  /** Team name as Azure DevOps spells it. Defaults to the project's default team. */
+  async resolveTeam(name?: string): Promise<string> {
+    if (name) return pick("teams", await this.listTeams(), (t) => t.name, name).name;
+    const project = await this.getProjectInfo();
+    const team = project.defaultTeam?.name ?? (await this.listTeams())[0]?.name;
+    if (!team) throw new Error("This project has no teams");
+    return team;
+  }
+
   async getTeamMembers(team: string): Promise<TeamMember[]> {
     const project = this.requireProject();
-    const t = encodeURIComponent(team);
-    const res = await this.get<{ value: TeamMember[] }>(
-      `${this.base}/_apis/projects/${encodeURIComponent(project)}/teams/${t}/members?api-version=7.1`,
-    );
-    return res.value;
+    return this.cache.getOrFetch(`members:${team}`, TTL.SPRINT, async () => (await this.get<{ value: TeamMember[] }>(
+      `${this.base}/_apis/projects/${enc(project)}/teams/${enc(team)}/members?$top=500&api-version=7.1`,
+    )).value);
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
@@ -1023,7 +1030,7 @@ export class AzureDevOpsClient {
   // ═══════════════════════════════════════════════════════════════════════════
 
   async listIterations(team: string): Promise<Iteration[]> {
-    return this.cache.getOrFetch(`iters:${this.cfg.project}:${team}`, TTL.ITERS, async () => {
+    return this.cache.getOrFetch(`iters:${this.cfg.project}:${team}`, TTL.SETUP, async () => {
       const res = await this.get<{ value: Iteration[] }>(
         this.tapis(team, "work/teamsettings/iterations?api-version=7.1"),
       );
@@ -1046,94 +1053,45 @@ export class AzureDevOpsClient {
   ): Promise<TeamCapacity[]> {
     const iterId = iterationId ?? (await this.getCurrentIteration(team))?.id;
     if (!iterId) return [];
-    const res = await this.get<{ value: TeamCapacity[] }>(
+    const res = await this.get<{ teamMembers?: TeamCapacity[] }>(
       this.tapis(
         team,
         `work/teamsettings/iterations/${encodeURIComponent(iterId)}/capacities?api-version=7.1`,
       ),
     );
-    return res.value;
+    return res.teamMembers ?? [];
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
   // BOARDS
   // ═══════════════════════════════════════════════════════════════════════════
 
-  async listBoards(
-    team: string,
-  ): Promise<Array<{ id: string; name: string; url: string }>> {
-    const res = await this.get<{
+  async listBoards(team: string): Promise<Array<{ id: string; name: string; url: string }>> {
+    return this.cache.getOrFetch(`boards:${team}`, TTL.SETUP, async () => (await this.get<{
       value: Array<{ id: string; name: string; url: string }>;
-    }>(this.tapis(team, "work/boards?api-version=7.1"));
-    return res.value;
+    }>(this.tapis(team, "work/boards?api-version=7.1"))).value);
   }
 
-  async getBoard(
-    team: string,
-    boardId: string,
-  ): Promise<{ id: string; name: string; columns: BoardColumn[] }> {
-    return this.get(this.tapis(team, `work/boards/${boardId}?api-version=7.1`));
+  async getBoard(team: string, boardId: string): Promise<{ id: string; name: string; columns: BoardColumn[] }> {
+    return this.cache.getOrFetch(`boards:${team}:${boardId}`, TTL.SPRINT, () =>
+      this.get(this.tapis(team, `work/boards/${boardId}?api-version=7.1`)));
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
   // BACKLOG
   // ═══════════════════════════════════════════════════════════════════════════
 
+  /** One page of the backlog, in priority order. Order is the only thing that needs every ID. */
   async getBacklog(
-    team: string,
-    backlogLevel = "Microsoft.RequirementCategory",
-  ): Promise<BacklogItem[]> {
-    const res = await this.get<{
-      workItems: Array<{ target: { id: number }; order: number }>;
-    }>(
-      this.tapis(
-        team,
-        `work/backlogs/${backlogLevel}/workItems?api-version=7.1`,
-      ),
-    );
-
-    const ids = res.workItems.map((w) => w.target.id);
-    const wis = await this.listWorkItemsById(ids);
-    const orderMap = new Map(res.workItems.map((w) => [w.target.id, w.order]));
-
-    return wis.map((wi) => ({
-      id: wi.id,
-      title: String(wi.fields["System.Title"] ?? ""),
-      type: String(wi.fields["System.WorkItemType"] ?? ""),
-      state: String(wi.fields["System.State"] ?? ""),
-      assignedTo:
-        (wi.fields["System.AssignedTo"] as { displayName?: string } | undefined)
-          ?.displayName ?? "Unassigned",
-      priority:
-        (wi.fields["Microsoft.VSTS.Common.Priority"] as number | undefined) ??
-        null,
-      storyPoints:
-        (wi.fields["Microsoft.VSTS.Scheduling.StoryPoints"] as
-          | number
-          | undefined) ?? null,
-      order: orderMap.get(wi.id) ?? 0,
-    }));
-  }
-
-  async listBacklogLevels(
-    team: string,
-  ): Promise<
-    Array<{ id: string; name: string; rank: number; workItemTypes: string[] }>
-  > {
-    const res = await this.get<{
-      value: Array<{
-        id: string;
-        name: string;
-        rank: number;
-        workItemTypes: Array<{ name: string }>;
-      }>;
-    }>(this.tapis(team, "work/backlogs?api-version=7.1"));
-    return res.value.map((b) => ({
-      id: b.id,
-      name: b.name,
-      rank: b.rank,
-      workItemTypes: b.workItemTypes.map((t) => t.name),
-    }));
+    team: string, level = "Microsoft.RequirementCategory", skip = 0, top = 15,
+  ): Promise<{ items: WorkItem[]; total: number }> {
+    const ids = await this.cache.getOrFetch(`wiql:backlog:${team}:${level}`, TTL.LIVE, async () => {
+      const { workItems } = await this.get<{ workItems: Array<{ target: { id: number } }> }>(
+        this.tapis(team, `work/backlogs/${enc(level)}/workItems?api-version=7.1`),
+      );
+      return workItems.map((w) => w.target.id);
+    });
+    return { items: await this.listWorkItemsById(ids.slice(skip, skip + top), { fields: LIST_FIELDS }), total: ids.length };
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
@@ -1143,7 +1101,7 @@ export class AzureDevOpsClient {
   async listAreaPaths(): Promise<
     Array<{ id: string; name: string; path: string; hasChildren: boolean }>
   > {
-    return this.cache.getOrFetch(`areas:${this.cfg.project}`, TTL.PATHS, async () => {
+    return this.cache.getOrFetch(`areas:${this.cfg.project}`, TTL.SETUP, async () => {
       type Node = { id: string; name: string; path: string; hasChildren: boolean; children?: Node[] };
       const root = await this.get<Node>(
         this.apis("wit/classificationnodes/areas?$depth=5&api-version=7.1"),
@@ -1151,14 +1109,14 @@ export class AzureDevOpsClient {
       const acc: Node[] = [];
       const flatten = (n: Node) => { acc.push(n); n.children?.forEach(flatten); };
       flatten(root);
-      return acc.map((n) => ({ id: n.id, name: n.name, path: n.path, hasChildren: n.hasChildren }));
+      return acc.map((n) => ({ id: n.id, name: n.name, path: fieldPath(n.path), hasChildren: n.hasChildren }));
     });
   }
 
   async listIterationPaths(): Promise<
     Array<{ id: string; name: string; path: string; startDate?: string; finishDate?: string }>
   > {
-    return this.cache.getOrFetch(`iterations:${this.cfg.project}`, TTL.PATHS, async () => {
+    return this.cache.getOrFetch(`iterations:${this.cfg.project}`, TTL.SETUP, async () => {
       type Node = {
         id: string; name: string; path: string; hasChildren: boolean;
         attributes?: { startDate?: string; finishDate?: string }; children?: Node[];
@@ -1170,7 +1128,7 @@ export class AzureDevOpsClient {
       const flatten = (n: Node) => { acc.push(n); n.children?.forEach(flatten); };
       flatten(root);
       return acc.map((n) => ({
-        id: n.id, name: n.name, path: n.path,
+        id: n.id, name: n.name, path: fieldPath(n.path),
         startDate: n.attributes?.startDate, finishDate: n.attributes?.finishDate,
       }));
     });
