@@ -572,6 +572,89 @@ export async function handleTeamsTool(graph: GraphClient, name: string, args: Ar
         }
         return { content };
       }
+
+      // ── Writing ────────────────────────────────────────────────────────────
+      case "teams_send_message": {
+        const [dest, message, images] = await Promise.all([
+          destination(graph, args),
+          compose(graph, args, need(args, "message")),
+          Promise.all((opt<string[]>(args, "images") ?? []).map(loadImage)),
+        ]);
+        if (images.length) {
+          message.body!.content += images.map((_, i) => `<p><img src="../hostedContents/${i + 1}/$value"></p>`).join("");
+          message.hostedContents = images.map((img, i) => ({
+            "@microsoft.graph.temporaryId": String(i + 1),
+            contentBytes: Buffer.from(img.bytes).toString("base64"),
+            contentType: img.type,
+          }));
+        }
+        return sentTo(dest.under ? "Reply" : "Message", dest, await graph.sendMessage(dest.where, message, dest.under));
+      }
+
+      case "teams_send_file": {
+        const filePath = need(args, "filePath");
+        // Settle these first, so a wrong name fails before anything is uploaded
+        const [dest, message] = await Promise.all([
+          destination(graph, args), compose(graph, args, opt<string>(args, "message") ?? ""),
+        ]);
+        const { attachment, size } = await graph.uploadFile(dest.where, filePath, opt(args, "fileName"));
+        message.body!.content += `<attachment id="${attachment.id}"></attachment>`;
+        message.attachments = [attachment];
+        return sentTo(`${attachment.name || basename(filePath)} (${Math.ceil(size / 1024)} KB)`, dest, await graph.sendMessage(dest.where, message, dest.under));
+      }
+
+      case "teams_update_message": {
+        const where = conversation(args);
+        const id = need(args, "messageId");
+        const under = parent(args, where);
+        await graph.updateMessage(where, id, await compose(graph, args, need(args, "message")), under);
+        return ok(`Message ${id} updated.`);
+      }
+
+      case "teams_delete_message": {
+        const where = conversation(args);
+        const id = need(args, "messageId");
+        await graph.deleteMessage(where, id, parent(args, where));
+        return ok(`Message ${id} deleted.`);
+      }
+
+      case "teams_react": {
+        const where = conversation(args);
+        const reaction = need(args, "reaction");
+        const remove = args["remove"] === true;
+        await graph.react(where, need(args, "messageId"), reaction, remove, parent(args, where));
+        return ok(`Reaction ${reaction} ${remove ? "removed" : "added"}.`);
+      }
+
+      case "teams_create_chat": {
+        const users = opt<string[]>(args, "users") ?? [];
+        if (!users.length) throw new Error("users is required");
+        const found = await Promise.all(users.map((u) => graph.findPerson(u)));
+        const chat = await graph.createChat(found.map((u) => u.id), opt(args, "topic"));
+        return ok(`${chat.chatType} chat with ${found.map((u) => u.displayName ?? u.id).join(", ")}\n  chatId: ${chat.id}`);
+      }
+
+      case "teams_add_chat_members": {
+        const chatId = need(args, "chatId");
+        const users = opt<string[]>(args, "users") ?? [];
+        if (!users.length) throw new Error("users is required");
+        let failed = 0;
+        const lines: string[] = [];
+        for (const u of users) {
+          try {
+            const found = await graph.findPerson(u);
+            await graph.addChatMember(chatId, found.id);
+            lines.push(`Added ${found.displayName ?? u}`);
+          } catch (e) {
+            failed++;
+            lines.push(`Failed ${u}: ${e instanceof Error ? e.message : e}`);
+          }
+        }
+        return { ...ok(lines.join("\n")), ...(failed === users.length ? { isError: true } : {}) };
+      }
+
+      default:
+        return { content: [{ type: "text", text: `Unknown tool: ${name}` }], isError: true };
     }
   } catch (e) {
     return fail(e, graph.session);
