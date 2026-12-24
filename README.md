@@ -4,10 +4,16 @@
 
 **azure-board-mcp** is an MCP (Model Context Protocol) server that connects AI agents to Azure DevOps and Microsoft Teams. Claude Code, Claude Desktop, Cursor, VS Code with GitHub Copilot, and any other MCP client can manage Azure Boards work items and sprints, review Azure Repos pull requests, debug Azure Pipelines builds, and read or send Teams messages.
 
+[![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_Azure_DevOps_MCP-0098FF)](https://vscode.dev/redirect/mcp/install?name=azure&config=%7B%22type%22%3A%22stdio%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22azure-board-mcp%40latest%22%5D%7D) [![Install in Cursor](https://img.shields.io/badge/Cursor-Install_Azure_DevOps_MCP-000000)](https://cursor.com/en/install-mcp?name=azure&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsImF6dXJlLWJvYXJkLW1jcEBsYXRlc3QiXX0%3D)
+
 - **One sign-in, no PAT:** a Microsoft browser sign-in covers Azure DevOps and Teams. A PAT works too.
 - **One command to install:** `npx azure-board-mcp install` sets up the editors it finds.
 - **52 tools:** 35 for Azure DevOps and 17 for Teams.
 - **Runs locally:** it talks from your machine straight to Microsoft's APIs. No server of mine sits in between.
+
+---
+
+**Contents:** [Quick start](#quick-start) · [Example prompts](#what-to-ask-your-ai-agent) · [Sign in](#sign-in-to-azure-devops-and-teams) · [Editor setup](#set-up-claude-code-cursor-vs-code-codex-and-more) · [Tools](#tools-35-for-azure-devops-17-for-microsoft-teams) · [FAQ](#faq) · [Changelog](https://github.com/broisnees/azure-mcp/blob/master/CHANGELOG.md)
 
 ---
 
@@ -76,7 +82,7 @@ Create a PAT at `https://dev.azure.com/{org}/_usersSettings/tokens` with scopes:
 
 ---
 
-## Set up Claude Code, Cursor, VS Code, and Claude Desktop
+## Set up Claude Code, Cursor, VS Code, Codex, and more
 
 ### Option A: automatic (recommended)
 
@@ -136,6 +142,15 @@ Detects and configures Claude Code, Cursor, VS Code, and Claude Desktop automati
   }
 }
 ```
+
+**OpenAI Codex CLI** (`~/.codex/config.toml`):
+```toml
+[mcp_servers.azure]
+command = "npx"
+args = ["-y", "azure-board-mcp@latest"]
+```
+
+**Windsurf** (`~/.codeium/windsurf/mcp_config.json`) and **Gemini CLI** (`~/.gemini/settings.json`) take the same JSON as Cursor.
 
 ---
 
@@ -318,6 +333,12 @@ A small program that gives an AI agent tools for Azure DevOps through the [Model
 
 ### How do I connect Claude Code to Azure DevOps?
 Run `npx azure-board-mcp install`, restart Claude Code, and ask it to sign in. Cursor, VS Code, and Claude Desktop work the same way.
+
+### How do I use Azure DevOps with GitHub Copilot in VS Code?
+Install the server with the VS Code button at the top or `npx azure-board-mcp install`, open Copilot Chat in agent mode, and ask about your work items or pull requests.
+
+### Can an AI agent send Microsoft Teams messages with this?
+Yes, as you, through your own sign-in. It can message a person, post in a channel, or reply in a thread from a Teams link. Sign in with `--read-only` to hide every Teams tool that sends, edits, or deletes.
 
 ### Do I need a personal access token?
 No. The default is a Microsoft browser sign-in. Use a PAT for CI, or when your organization blocks third-party apps.
