@@ -1458,10 +1458,14 @@ export class AzureDevOpsClient {
   // ═══════════════════════════════════════════════════════════════════════════
 
   async listPipelines(): Promise<Pipeline[]> {
-    const res = await this.get<{ value: Pipeline[] }>(
-      this.apis("pipelines?api-version=7.1"),
-    );
-    return res.value;
+    return this.cache.getOrFetch("pipelines", TTL.SPRINT, async () =>
+      (await this.get<{ value: Pipeline[] }>(this.apis("pipelines?api-version=7.1"))).value);
+  }
+
+  /** Pipeline by ID or name. */
+  async resolvePipeline(which: string): Promise<number> {
+    if (/^#?\d+$/.test(which)) return Number(which.replace("#", ""));
+    return pick("pipelines", await this.listPipelines(), (p) => p.name, which).id;
   }
 
   async listBuilds(
@@ -1475,7 +1479,7 @@ export class AzureDevOpsClient {
   ): Promise<Build[]> {
     const p = new URLSearchParams({ "api-version": "7.1" });
     if (opts.pipelineId) p.set("definitions", String(opts.pipelineId));
-    if (opts.branch) p.set("branchName", opts.branch);
+    if (opts.branch) p.set("branchName", withRefsHeads(opts.branch));
     if (opts.status) p.set("statusFilter", opts.status);
     if (opts.result) p.set("resultFilter", opts.result);
     if (opts.top) p.set("$top", String(opts.top));
@@ -1487,9 +1491,7 @@ export class AzureDevOpsClient {
   }
 
   async getBuild(buildId: number): Promise<Build> {
-    return this.get<Build>(
-      this.apis(`build/builds/${buildId}?api-version=7.1`),
-    );
+    return this.get<Build>(this.apis(`build/builds/${buildId}?api-version=7.1`));
   }
 
   async getBuildTimeline(buildId: number): Promise<BuildTimeline> {
@@ -1498,21 +1500,18 @@ export class AzureDevOpsClient {
     );
   }
 
-  async getBuildLogs(buildId: number): Promise<BuildLog[]> {
-    const res = await this.get<{ value: BuildLog[] }>(
+  /** Line count per log ID, so only the end of a long log has to be downloaded. */
+  async getBuildLogLengths(buildId: number): Promise<Map<number, number>> {
+    const { value } = await this.get<{ value: Array<{ id: number; lineCount: number }> }>(
       this.apis(`build/builds/${buildId}/logs?api-version=7.1`),
     );
-    return res.value;
+    return new Map(value.map((l) => [l.id, l.lineCount]));
   }
 
-  async getBuildLogContent(buildId: number, logId: number): Promise<string> {
-    const res = await this.request(
-      this.apis(`build/builds/${buildId}/logs/${logId}?api-version=7.1`),
-      {
-        headers: { ...this.headers, Accept: "text/plain" },
-      },
-    );
-    if (!res.ok) throw new Error(`GET build log → ${res.status}`);
+  async getBuildLogContent(buildId: number, logId: number, startLine = 1): Promise<string> {
+    const url = this.apis(`build/builds/${buildId}/logs/${logId}?${startLine > 1 ? `startLine=${startLine}&` : ""}api-version=7.1`);
+    const res = await this.request(url, { headers: { Accept: "text/plain" } });
+    await check(res, "GET", url);
     return res.text();
   }
 
@@ -1522,7 +1521,7 @@ export class AzureDevOpsClient {
     variables?: Record<string, string>,
   ): Promise<Build> {
     const body: Record<string, unknown> = { definition: { id: pipelineId } };
-    if (branch) body["sourceBranch"] = branch;
+    if (branch) body["sourceBranch"] = withRefsHeads(branch);
     if (variables) body["parameters"] = JSON.stringify(variables);
     return this.post<Build>(this.apis("build/builds?api-version=7.1"), body);
   }
@@ -1536,19 +1535,6 @@ export class AzureDevOpsClient {
   // ═══════════════════════════════════════════════════════════════════════════
   // RELEASES
   // ═══════════════════════════════════════════════════════════════════════════
-
-  async listReleaseDefinitions(): Promise<ReleaseDefinition[]> {
-    const res = await this.get<{ value: ReleaseDefinition[] }>(
-      this.rmapis("release/definitions?$expand=environments&api-version=7.1"),
-    );
-    return res.value;
-  }
-
-  async getReleaseDefinition(id: number): Promise<ReleaseDefinition> {
-    return this.get<ReleaseDefinition>(
-      this.rmapis(`release/definitions/${id}?api-version=7.1`),
-    );
-  }
 
   async listReleases(
     opts: {
@@ -1569,12 +1555,6 @@ export class AzureDevOpsClient {
       this.rmapis(`release/releases?${p.toString()}`),
     );
     return res.value;
-  }
-
-  async getRelease(releaseId: number): Promise<Release> {
-    return this.get<Release>(
-      this.rmapis(`release/releases/${releaseId}?api-version=7.1`),
-    );
   }
 
   async createRelease(
