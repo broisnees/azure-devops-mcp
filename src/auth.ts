@@ -308,17 +308,25 @@ export class AuthSession {
 
 export async function cmdLogout(): Promise<void> {
   try {
-    await unlink(AUTH_FILE);
-    console.log(`Logged out (removed ${AUTH_FILE})`);
+    await unlink(authFile());
+    console.log(`Logged out (removed ${authFile()})`);
   } catch {
     console.log("No stored credentials found.");
   }
 }
 
 export async function cmdCheck(): Promise<void> {
-  const auth = await loadAuth();
-  if (!auth) {
+  const session = await AuthSession.load();
+  if (!session.signedIn) {
     console.log("Not authenticated.\nRun: npx azure-board-mcp authenticate");
+    return;
+  }
+  const auth = session.ado;
+  let header: string;
+  try {
+    header = await session.adoHeader();
+  } catch (e) {
+    console.log(`\n  ✗ ${e instanceof Error ? e.message : e}`);
     return;
   }
 
@@ -334,17 +342,33 @@ export async function cmdCheck(): Promise<void> {
     console.log(`  Expires: ${dt}${expired ? " (EXPIRED)" : ""}`);
   }
 
-  const header = buildAuthHeader(auth);
-  const res = await fetch(
-    "https://app.vssps.visualstudio.com/_apis/profile/profiles/me?api-version=7.1",
-    { headers: { Authorization: header, Accept: "application/json" } },
-  );
-  if (res.ok) {
-    const p = (await res.json()) as { displayName: string; emailAddress: string };
-    console.log(`\n  ✓ Token valid — ${p.displayName} (${p.emailAddress})`);
+  // connectionData accepts org-scoped PATs, which the profile endpoint rejects
+  const res = await fetch(`https://dev.azure.com/${auth.org}/_apis/connectionData`, {
+    headers: { Authorization: header, Accept: "application/json" },
+  });
+  if (res.ok && res.status !== 203) {
+    const c = (await res.json()) as { authenticatedUser?: { providerDisplayName?: string } };
+    console.log(`\n  ✓ Azure DevOps: ${c.authenticatedUser?.providerDisplayName ?? "ok"}`);
   } else {
-    console.log(`\n  ✗ Token invalid (${res.status} ${res.statusText})`);
+    console.log(`\n  ✗ Azure DevOps rejected the credentials (${res.status}). Run: npx azure-board-mcp authenticate`);
   }
+
+  if (!session.teamsEnabled) {
+    console.log("  – Teams off: sign in with `authenticate` (browser) to turn it on");
+    return;
+  }
+  try {
+    await session.graphToken();
+    console.log("  ✓ Teams connected through the same sign-in");
+    printMissingScopes(session.teamsScopes, session.readOnly);
+  } catch (e) {
+    console.log(`  ✗ Teams: ${e instanceof Error ? e.message : e}`);
+  }
+}
+
+function printMissingScopes(granted: string[], readOnly: boolean, log: (l: string) => void = console.log): void {
+  const missing = missingTeamsScopes(granted, readOnly);
+  if (missing.length) log(`    Not granted, so some Teams tools will fail: ${missing.join(", ")}`);
 }
 
 export async function cmdAuthenticate(opts: {
@@ -352,11 +376,18 @@ export async function cmdAuthenticate(opts: {
   readOnly?: boolean;
   clientId?: string;
   tenantId?: string;
+  teams?: boolean;
+  deviceCode?: boolean;
 }): Promise<void> {
   if (opts.pat) {
     await flowPat();
   } else {
-    await flowOAuth(opts.readOnly ?? false, opts.clientId, opts.tenantId);
+    try {
+      await signIn(opts, { interactive: true, log: (l) => console.log(l), chooseOrg: (orgs) => pickFromList("Organization", orgs) });
+    } catch (e) {
+      console.error(`\n${e instanceof Error ? e.message : e}`);
+      process.exit(1);
+    }
   }
 }
 
@@ -406,7 +437,7 @@ async function flowPat(): Promise<void> {
 
   console.log(`\n✓  Saved  —  ${org}`);
   console.log(`   No project selected yet — the AI will ask you when the MCP starts.`);
-  console.log(`   Stored at ${AUTH_FILE}\n`);
+  console.log(`   Stored at ${authFile()}\n`);
 }
 
 // ── OAuth browser flow (pure fetch — no MSAL) ────────────────────────────────
