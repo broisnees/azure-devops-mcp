@@ -121,7 +121,187 @@ async function save(auth: StoredAuth): Promise<void> {
   await rename(tmp, authFile());
 }
 
-  await writeFile(AUTH_FILE, JSON.stringify(auth, null, 2), { mode: 0o600 });
+// ── Tokens ────────────────────────────────────────────────────────────────────
+
+interface TokenResponse {
+  access_token: string;
+  expires_in: number;
+  refresh_token?: string;
+  scope?: string;
+}
+
+export class AuthError extends Error {}
+
+async function requestToken(tenantId: string, params: Record<string, string>): Promise<TokenResponse> {
+  const res = await send(`https://login.microsoftonline.com/${tenantId}/oauth2/v2.0/token`, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams(params).toString(),
+  }, true);
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as { error?: string; error_description?: string };
+    throw new AuthError(`${err.error ?? "unknown_error"}: ${err.error_description ?? res.statusText}`);
+  }
+  return (await res.json()) as TokenResponse;
+}
+
+/** "https://graph.microsoft.com/Chat.Read openid" → ["Chat.Read", "openid"] */
+const parseScopes = (scope = "") =>
+  scope.split(/\s+/).filter(Boolean).map((s) => s.replace(/^https:\/\/graph\.microsoft\.com\//i, ""));
+
+const EXPIRY_MARGIN_MS = 5 * 60_000;
+const REAUTH = "Call the sign_in tool, or run: npx azure-board-mcp authenticate";
+
+/**
+ * Credentials for a running server. DevOps uses env vars when set, otherwise the stored
+ * sign-in. Teams always uses the stored sign-in, since Graph does not accept a PAT.
+ */
+export class AuthSession {
+  /** Called when another process signed in and this one took it over. */
+  onSwitch?: () => void;
+  private writes: Promise<void> = Promise.resolve(); // one file write at a time
+  private pending = new Map<string, Promise<TokenResponse>>();
+
+  constructor(
+    private env: StoredAuth | null,
+    private signIn: StoredAuth | null,
+  ) {}
+
+  /** Always returns a session. One without credentials can still run the sign_in tool. */
+  static async load(): Promise<AuthSession> {
+    return new AuthSession(envAuth(), await readStored());
+  }
+
+  /** Pick up a sign-in that was just saved, without restarting the server. */
+  async reload(): Promise<void> {
+    this.signIn = await readStored();
+  }
+
+  /**
+   * Take over what another process saved since: a renewed token, or a new sign-in from
+   * `authenticate` in a terminal, which used to need an editor restart to be noticed.
+   */
+  async sync(): Promise<void> {
+    const stored = await readStored();
+    if (!stored) return;
+    const mine = this.signIn;
+    const same = mine && mine.signInId === stored.signInId && mine.type === stored.type && mine.org === stored.org
+      && (mine.type === "oauth" || mine.token === stored.token);
+    // The project is a choice of this session, so another one switching must not move it
+    this.signIn = same ? { ...stored, project: mine.project } : stored;
+    if (!same) this.onSwitch?.();
+  }
+
+  get signedIn(): boolean { return Boolean(this.env ?? this.signIn); }
+  get fromEnv(): boolean { return Boolean(this.env); }
+  get ado(): StoredAuth {
+    const auth = this.env ?? this.signIn;
+    if (!auth) throw new AuthError(`Not signed in. ${REAUTH}`);
+    return auth;
+  }
+
+  get readOnly(): boolean { return this.signIn?.readOnly ?? false; }
+  get teamsScopes(): string[] { return this.signIn?.teamsScopes ?? []; }
+  get teamsEnabled(): boolean {
+    return this.signIn?.type === "oauth" && Boolean(this.signIn.refreshToken) && hasTeamsAccess(this.teamsScopes);
+  }
+
+  private get canRefreshAdo(): boolean {
+    return !this.env && Boolean(this.signIn?.refreshToken);
+  }
+
+  /** Authorization header for Azure DevOps, refreshed when it is about to expire. */
+  async adoHeader(force = false): Promise<string> {
+    const stale = () => (this.ado.expiresAt ?? Infinity) - EXPIRY_MARGIN_MS < Date.now();
+    if (this.canRefreshAdo && !force && stale()) await this.sync();
+    if (this.canRefreshAdo && (force || stale())) {
+      const t = await this.refresh(ADO_SCOPE);
+      this.ado.token = t.access_token;
+      this.ado.expiresAt = Date.now() + t.expires_in * 1000;
+      // A failed write only costs an extra renewal next start
+      await this.persist({ token: this.ado.token, expiresAt: this.ado.expiresAt }).catch(() => {});
+    }
+    return buildAuthHeader(this.ado);
+  }
+
+  /** A different header to try after `rejected` got a 401, or undefined when there is none. */
+  async renewAdo(rejected: string): Promise<string | undefined> {
+    if (this.env) return undefined;
+    if (buildAuthHeader(this.ado) === rejected) await this.sync();
+    const now = buildAuthHeader(this.ado);
+    if (now !== rejected) return now;
+    return this.canRefreshAdo ? this.adoHeader(true) : undefined;
+  }
+
+  /** Microsoft Graph access token, minted from the same sign-in. */
+  async graphToken(force = false): Promise<string> {
+    if (!this.signIn?.refreshToken) {
+      throw new AuthError(`Teams needs the browser sign-in (a PAT only covers Azure DevOps). ${REAUTH}`);
+    }
+    const good = () => (this.signIn?.graph?.expiresAt ?? 0) - EXPIRY_MARGIN_MS > Date.now();
+    if (!force && !good()) await this.sync();
+    if (force || !good()) {
+      const t = await this.refresh(GRAPH_SCOPE);
+      const graph = { token: t.access_token, expiresAt: Date.now() + t.expires_in * 1000 };
+      this.signIn!.graph = graph;
+      await this.persist({ graph }).catch(() => {});
+    }
+    return this.signIn!.graph!.token;
+  }
+
+  async setProject(project: string): Promise<void> {
+    this.ado.project = project;
+    // Env credentials win on every start, so there is nothing to persist for them, and
+    // writing them out would replace the stored sign-in that Teams depends on.
+    if (this.env) return;
+    await this.persist({ project });
+  }
+
+  /** Concurrent callers share one refresh per resource. */
+  private refresh(scope: string): Promise<TokenResponse> {
+    const running = this.pending.get(scope);
+    if (running) return running;
+    const p = this.doRefresh(scope).finally(() => this.pending.delete(scope));
+    this.pending.set(scope, p);
+    return p;
+  }
+
+  private async doRefresh(scope: string, again = true): Promise<TokenResponse> {
+    const auth = this.signIn!;
+    try {
+      const t = await requestToken(auth.tenantId ?? BUNDLED_TENANT_ID, {
+        client_id: auth.clientId ?? BUNDLED_CLIENT_ID,
+        grant_type: "refresh_token",
+        refresh_token: auth.refreshToken!,
+        scope: `${scope} offline_access`,
+      });
+      if (t.refresh_token) {
+        auth.refreshToken = t.refresh_token;
+        await this.persist({ refreshToken: t.refresh_token }).catch(() => {});
+      }
+      return t;
+    } catch (e) {
+      if (e instanceof AuthError && again) {
+        await this.sync();
+        if (this.signIn?.refreshToken && this.signIn.signInId !== auth.signInId) return this.doRefresh(scope, false);
+      }
+      if (e instanceof AuthError) throw new AuthError(`Sign-in could not be renewed. ${REAUTH}\n${e.message}`);
+      throw e;
+    }
+  }
+
+  /** Merge into the file on disk so another process's project switch is not lost. */
+  private persist(patch: Partial<StoredAuth>): Promise<void> {
+    const write = this.writes.then(async () => {
+      const current = await readStored();
+      const mine = this.signIn;
+      // Signed out, or signed in again, while this process was running: leave that alone
+      if (!current || !mine || current.type !== mine.type || current.signInId !== mine.signInId) return;
+      await save({ ...current, ...patch });
+    });
+    this.writes = write.catch(() => {});
+    return write;
+  }
 }
 
 // ── CLI commands ──────────────────────────────────────────────────────────────
