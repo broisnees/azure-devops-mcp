@@ -448,17 +448,31 @@ function generatePkce(): { verifier: string; challenge: string } {
   return { verifier, challenge };
 }
 
-async function flowOAuth(readOnly: boolean, clientIdArg?: string, tenantIdArg?: string): Promise<void> {
-  // Priority: CLI flag → env var → bundled default
-  const clientId = clientIdArg ?? process.env["AZURE_CLIENT_ID"] ?? BUNDLED_CLIENT_ID;
-  const tenantId = tenantIdArg ?? process.env["AZURE_TENANT_ID"] ?? BUNDLED_TENANT_ID;
+export interface SignInIO {
+  /** true when stdin is a terminal. In the MCP server stdin carries the protocol. */
+  interactive: boolean;
+  log(line: string): void;
+  chooseOrg(orgs: string[]): Promise<string>;
+}
 
-  if (clientIdArg || tenantIdArg) {
-    console.log(`Using custom app: client=${clientId} tenant=${tenantId}`);
-  }
-  const scopes = readOnly ? ADO_SCOPES_READONLY : ADO_SCOPES_FULL;
-  const allScopes = [...scopes, "offline_access"].join(" ");
+export interface SignInOptions {
+  readOnly?: boolean;
+  clientId?: string;
+  tenantId?: string;
+  teams?: boolean;
+  org?: string;
+  deviceCode?: boolean; // for machines without a browser
+}
 
+/** One browser round trip: open the sign-in page, wait for the code, swap it for tokens. */
+async function browserSignIn(opts: {
+  clientId: string;
+  tenantId: string;
+  scope: string;
+  extra?: Record<string, string>;
+}, io: SignInIO): Promise<TokenResponse> {
+  const { clientId, tenantId } = opts;
+  const scope = `${opts.scope} offline_access`;
   const port = await findFreePort();
   const redirectUri = `http://localhost:${port}`;
 
@@ -475,77 +489,127 @@ async function flowOAuth(readOnly: boolean, clientIdArg?: string, tenantIdArg?: 
     code_challenge: challenge,
     code_challenge_method: "S256",
     state,
+    ...opts.extra,
   });
   const authUrl =
     `https://login.microsoftonline.com/${tenantId}/oauth2/v2.0/authorize` +
-    `?${authParams}&scope=${encodeURIComponent(allScopes)}`;
+    `?${authParams}&scope=${encodeURIComponent(scope)}`;
 
-  console.log("\nOpening browser for Azure sign-in…");
-  console.log("If it doesn't open, visit:\n");
-  console.log(`  ${authUrl}\n`);
-  openBrowser(authUrl);
-
-  const code = await waitForAuthCode(port, state);
+  io.log(`If it doesn't open, copy this whole link into a browser on this machine:\n\n  ${authUrl}\n`);
+  const code = await waitForAuthCode(port, state, authUrl, io);
 
   // Exchange code for token with a plain POST — no MSAL, no client_secret needed
-  process.stdout.write("Exchanging code for token… ");
-  const tokenRes = await fetch(
-    `https://login.microsoftonline.com/${tenantId}/oauth2/v2.0/token`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
-        client_id: clientId,
-        grant_type: "authorization_code",
-        code,
-        redirect_uri: redirectUri,
-        code_verifier: verifier,
-        scope: allScopes,
-      }).toString(),
-    },
-  );
+  return requestToken(tenantId, {
+    client_id: clientId,
+    grant_type: "authorization_code",
+    code,
+    redirect_uri: redirectUri,
+    code_verifier: verifier,
+    scope,
+  });
+}
 
-  if (!tokenRes.ok) {
-    process.stdout.write("failed.\n");
-    const err = (await tokenRes.json().catch(() => ({}))) as { error?: string; error_description?: string };
-    console.error(`\n${err.error ?? "unknown_error"}: ${err.error_description ?? tokenRes.statusText}`);
-    process.exit(1);
+/** Sign in from any other device by typing a short code. Needs no browser or localhost here. */
+async function deviceSignIn(opts: { clientId: string; tenantId: string; scope: string }, io: SignInIO): Promise<TokenResponse> {
+  const res = await fetch(`https://login.microsoftonline.com/${opts.tenantId}/oauth2/v2.0/devicecode`, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ client_id: opts.clientId, scope: `${opts.scope} offline_access` }).toString(),
+  });
+  const d = (await res.json()) as {
+    device_code: string; user_code: string; verification_uri: string; expires_in: number; interval?: number;
+    error?: string; error_description?: string;
+  };
+  if (!res.ok) throw new AuthError(`${d.error}: ${d.error_description}`);
+  io.log(`On any device, open ${d.verification_uri} and enter the code ${d.user_code}`);
+
+  let wait = (d.interval ?? 5) * 1000;
+  const deadline = Date.now() + d.expires_in * 1000;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, wait));
+    try {
+      return await requestToken(opts.tenantId, {
+        client_id: opts.clientId,
+        grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+        device_code: d.device_code,
+      });
+    } catch (e) {
+      const msg = e instanceof AuthError ? e.message : "";
+      if (msg.startsWith("slow_down")) wait += 5000;
+      else if (!msg.startsWith("authorization_pending")) throw e;
+    }
+  }
+  throw new AuthError("The code expired before anyone entered it. Try again.");
+}
+
+/** Browser sign-in for Azure DevOps and Teams. Saves the result. */
+export async function signIn(opts: SignInOptions, io: SignInIO): Promise<void> {
+  // Priority: CLI flag → env var → bundled default
+  const clientId = opts.clientId ?? process.env["AZURE_CLIENT_ID"] ?? BUNDLED_CLIENT_ID;
+  const tenantId = opts.tenantId ?? process.env["AZURE_TENANT_ID"] ?? BUNDLED_TENANT_ID;
+
+  if (opts.clientId || opts.tenantId) {
+    io.log(`Using custom app: client=${clientId} tenant=${tenantId}`);
   }
 
-  const tokenData = (await tokenRes.json()) as {
-    access_token: string;
-    expires_in: number;
-    id_token?: string;
-  };
-  process.stdout.write("ok.\n");
+  if (!opts.deviceCode) io.log("\nOpening browser for Microsoft sign-in…");
+  const tokenData = await (opts.deviceCode ? deviceSignIn : browserSignIn)({ clientId, tenantId, scope: ADO_SCOPE }, io);
 
   const accessToken = tokenData.access_token;
   const expiresAt = Date.now() + tokenData.expires_in * 1000;
 
   // Extract display name from JWT payload
   let displayName = "(unknown)";
+  let upn: string | undefined;
   try {
     const payload = JSON.parse(Buffer.from(accessToken.split(".")[1]!, "base64url").toString()) as {
       name?: string; upn?: string; unique_name?: string;
     };
+    upn = payload.upn ?? payload.unique_name;
     displayName = payload.name ?? payload.upn ?? payload.unique_name ?? "(unknown)";
   } catch { /* ignore */ }
 
-  console.log(`\nSigned in as ${displayName}\n`);
+  io.log(`\nSigned in as ${displayName}\n`);
 
   const bearerHeaders = { Authorization: `Bearer ${accessToken}`, Accept: "application/json" };
 
-  // Get the user's organizations
-  let org: string;
-  const profileRes = await fetch(
+  const org = opts.org ?? (await findOrg(bearerHeaders, io));
+  const previous = await loadAuth();
+
+  const auth: StoredAuth = {
+    type: "oauth", org, token: accessToken, expiresAt, displayName,
+    project: previous?.org === org ? previous.project : undefined,
+    signInId: randomBytes(8).toString("hex"),
+    refreshToken: tokenData.refresh_token, clientId, tenantId, readOnly: opts.readOnly,
+  };
+  await save(auth); // DevOps is usable from here on, whatever happens with Teams
+
+  io.log(`\n✓  Saved  —  ${org}`);
+  if (opts.teams !== false) await connectTeams(auth, io, opts.deviceCode ?? false, upn);
+}
+
+async function findOrg(headers: Record<string, string>, io: SignInIO): Promise<string> {
+  const get = async <T>(url: string): Promise<T | undefined> => {
+    const res = await fetch(url, { headers });
+    return res.ok && res.status !== 203 ? ((await res.json()) as T) : undefined;
+  };
+  const profile = await get<{ publicAlias: string }>(
     "https://app.vssps.visualstudio.com/_apis/profile/profiles/me?api-version=7.1",
-    { headers: bearerHeaders },
   );
-  if (profileRes.ok) {
-    const profile = (await profileRes.json()) as { publicAlias: string };
-    const accountsRes = await fetch(
-      `https://app.vssps.visualstudio.com/_apis/accounts?memberId=${profile.publicAlias}&api-version=7.1`,
-      { headers: bearerHeaders },
+  const accounts = profile && await get<{ value: Array<{ accountName: string }> }>(
+    `https://app.vssps.visualstudio.com/_apis/accounts?memberId=${profile.publicAlias}&api-version=7.1`,
+  );
+  const orgs = accounts?.value.map((a) => a.accountName) ?? [];
+  if (orgs.length === 1) return orgs[0]!;
+  if (orgs.length) return io.chooseOrg(orgs);
+  if (!io.interactive) throw new Error("Could not find your Azure DevOps organization. Pass its name as org.");
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  const typed = (await rl.question("Organization name: ")).trim();
+  rl.close();
+  if (!typed) throw new Error("Organization is required.");
+  return typed;
+}
+
     );
     if (accountsRes.ok) {
       const accounts = (await accountsRes.json()) as { value: Array<{ accountName: string }> };
