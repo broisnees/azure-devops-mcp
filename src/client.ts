@@ -540,62 +540,46 @@ export class AzureDevOpsClient {
   // PROFILE & PERMISSIONS
   // ═══════════════════════════════════════════════════════════════════════════
 
-  async getMyProfile(): Promise<UserProfile> {
-    return this.cache.getOrFetch("user", TTL.USER, () =>
-      this.get<UserProfile>(
-        "https://app.vssps.visualstudio.com/_apis/profile/profiles/me?api-version=7.1",
-      ),
-    );
-  }
-
   async getProjectInfo(): Promise<ProjectInfo> {
     const p = this.requireProject();
-    return this.cache.getOrFetch(`project:${p}`, TTL.PROJECT, () =>
+    return this.cache.getOrFetch(`project:${p}`, TTL.STABLE, () =>
       this.get<ProjectInfo>(
         `${this.base}/_apis/projects/${encodeURIComponent(p)}?includeCapabilities=true&api-version=7.1`,
       ),
     );
   }
 
-  /** Download any URL with auth headers — used to fetch inline images from work item HTML. */
+  /** Download any URL (auth is only sent to Azure DevOps hosts) — used to fetch inline images from work item HTML. */
   async downloadAttachment(url: string): Promise<{ data: string; mimeType: string } | null> {
     try {
       const res = await this.request(url, {
-        headers: { Authorization: this.headers["Authorization"]!, Accept: "*/*" },
+        headers: { Accept: "*/*" },
       });
       if (!res.ok) return null;
-      const ct = res.headers.get("content-type") ?? "image/png";
-      const mimeType = ct.split(";")[0]?.trim() ?? "image/png";
-      const buf = await res.arrayBuffer();
-      return { data: Buffer.from(buf).toString("base64"), mimeType };
+      // By content: attachments often come as application/octet-stream, which no client displays
+      const bytes = Buffer.from(await res.arrayBuffer());
+      const { type } = sniff(bytes);
+      if (!/^image\/(png|jpeg|gif|webp)$/.test(type) || bytes.length > MAX_IMAGE) return null;
+      return { data: bytes.toString("base64"), mimeType: type };
     } catch {
       return null;
     }
   }
 
   async listProjects(): Promise<ProjectInfo[]> {
-    const res = await this.get<{ value: ProjectInfo[] }>(
-      `${this.base}/_apis/projects?api-version=7.1`,
-    );
-    return res.value;
+    return this.cache.getOrFetch("projects", TTL.SPRINT, async () => (await this.get<{ value: ProjectInfo[] }>(
+      `${this.base}/_apis/projects?$top=1000&api-version=7.1`,
+    )).value);
   }
 
-  async checkPermissions(): Promise<{
-    profile: boolean;
-    workItems: boolean;
-    builds: boolean;
-    releases: boolean;
-    repos: boolean;
-    boards: boolean;
-    details: Record<string, string>;
-  }> {
+  async checkPermissions(): Promise<Array<{ label: string; ok: boolean; msg: string }>> {
     const probe = async (label: string, fn: () => Promise<unknown>) => {
       try {
         await fn();
         return { label, ok: true, msg: "✅ allowed" };
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
-        const code = msg.match(/→ (\d+)/)?.[1];
+        const code = String(e instanceof ApiError ? e.status : "");
         return {
           label,
           ok: false,
@@ -612,27 +596,19 @@ export class AzureDevOpsClient {
     };
 
     const results = await Promise.all([
-      probe("profile", () => this.getMyProfile()),
+      probe("identity", () => this.getMe()),
       probe("workItems", () =>
         this.queryWiql(
-          `SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = '${this.requireProject()}'`,
+          `SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = '${wiqlEsc(this.requireProject())}'`, 1,
         ),
       ),
       probe("builds", () => this.listPipelines()),
-      probe("releases", () => this.listReleaseDefinitions()),
+      probe("releases", () => this.get(this.rmapis("release/definitions?$top=1&api-version=7.1"))),
       probe("repos", () => this.listRepositories()),
       probe("boards", () => this.listTeams()),
     ]);
 
-    return {
-      profile: results[0]!.ok,
-      workItems: results[1]!.ok,
-      builds: results[2]!.ok,
-      releases: results[3]!.ok,
-      repos: results[4]!.ok,
-      boards: results[5]!.ok,
-      details: Object.fromEntries(results.map((r) => [r.label, r.msg])),
-    };
+    return results;
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
@@ -640,37 +616,11 @@ export class AzureDevOpsClient {
   // ═══════════════════════════════════════════════════════════════════════════
 
   async listWorkItemTypes(): Promise<WorkItemType[]> {
-    const res = await this.get<{ value: WorkItemType[] }>(
-      this.apis("wit/workitemtypes?api-version=7.1"),
-    );
-    return res.value;
-  }
-
-  async getWorkItemTypeFields(typeName: string): Promise<WorkItemTypeField[]> {
-    const t = encodeURIComponent(typeName);
-    const res = await this.get<{ value: WorkItemTypeField[] }>(
-      this.apis(
-        `wit/workitemtypes/${t}/fields?$expand=allowedValues&api-version=7.1`,
-      ),
-    );
-    return res.value;
-  }
-
-  async listAllFields(): Promise<WorkItemField[]> {
-    const res = await this.get<{ value: WorkItemField[] }>(
-      this.apis("wit/fields?api-version=7.1"),
-    );
-    return res.value;
-  }
-
-  async getWorkItemTypeStates(
-    typeName: string,
-  ): Promise<Array<{ name: string; color: string; category: string }>> {
-    const t = encodeURIComponent(typeName);
-    const res = await this.get<{
-      value: Array<{ name: string; color: string; category: string }>;
-    }>(this.apis(`wit/workitemtypes/${t}/states?api-version=7.1`));
-    return res.value;
+    return this.cache.getOrFetch(`types:${this.requireProject()}`, TTL.STABLE, async () => {
+      const res = await this.get<{ value: WorkItemType[] }>(this.apis("wit/workitemtypes?api-version=7.1"));
+      // The full answer is over 500 KB, nearly all of it form layouts
+      return res.value.filter((t) => !t.isDisabled).map(({ name, states }) => ({ name, states }) as WorkItemType);
+    });
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
@@ -734,16 +684,28 @@ export class AzureDevOpsClient {
       });
     }
 
+    for (const [k, v] of Object.entries(input.fields ?? {})) ops.push(field(k, v));
+
     const type = encodeURIComponent(input.type);
-    return this.patch<WorkItem>(
+    return this.changing([input.parentId], this.patch<WorkItem>(
       this.apis(`wit/workitems/$${type}?api-version=7.1`),
       ops,
       "application/json-patch+json",
-    );
+    ));
+  }
+
+  /** Run a write, then drop cached copies. Also when it fails: it may have reached the server. */
+  private async changing<T>(ids: Array<number | undefined>, write: Promise<T>): Promise<T> {
+    try {
+      return await write;
+    } finally {
+      for (const id of ids) if (id) this.cache.invalidate(`wi:${id}`);
+      this.cache.invalidate("wiql");
+    }
   }
 
   async getWorkItem(id: number): Promise<WorkItem> {
-    return this.cache.getOrFetch(`wi:${id}`, TTL.WI, () =>
+    return this.cache.getOrFetch(`wi:${id}`, TTL.LIVE, () =>
       this.get<WorkItem>(this.apis(`wit/workitems/${id}?$expand=all&api-version=7.1`)),
     );
   }
@@ -752,8 +714,10 @@ export class AzureDevOpsClient {
     const ops: PatchOp[] = [];
 
     if (input.title) ops.push(field("System.Title", input.title));
-    if (input.description)
+    if (input.description !== undefined)
       ops.push(field("System.Description", input.description));
+    if (input.reproSteps !== undefined)
+      ops.push(field("Microsoft.VSTS.TCM.ReproSteps", input.reproSteps));
     if (input.assignedTo !== undefined)
       ops.push(field("System.AssignedTo", input.assignedTo));
     if (input.priority !== undefined)
@@ -782,7 +746,7 @@ export class AzureDevOpsClient {
       ops.push(
         field("Microsoft.VSTS.Scheduling.CompletedWork", input.completedWork),
       );
-    if (input.acceptanceCriteria)
+    if (input.acceptanceCriteria !== undefined)
       ops.push(
         field(
           "Microsoft.VSTS.Common.AcceptanceCriteria",
@@ -799,20 +763,39 @@ export class AzureDevOpsClient {
         path: "/fields/System.History",
         value: input.comment,
       });
+    for (const [k, v] of Object.entries(input.fields ?? {})) ops.push(field(k, v));
 
-    return this.patch<WorkItem>(
+    let oldParent: number | undefined;
+    if (input.parentId !== undefined) {
+      this.cache.invalidate(`wi:${input.id}`); // positions below must be current
+      const { relations = [], rev } = await this.getWorkItem(input.id);
+      const at = relations.findIndex((r) => r.rel === "System.LinkTypes.Hierarchy-Reverse");
+      const parentNow = at >= 0 ? Number(relations[at]!.url.split("/").pop()) : 0;
+      if (parentNow === input.parentId) {
+        if (!ops.length) throw new Error(input.parentId ? `#${input.parentId} already is the parent of #${input.id}.` : `#${input.id} has no parent to remove.`);
+      } else if (at >= 0) {
+        oldParent = parentNow;
+        // Relations are removed by position, so refuse if someone edited in between
+        ops.unshift({ op: "test", path: "/rev", value: rev });
+        ops.push({ op: "remove", path: `/relations/${at}` });
+      }
+      if (input.parentId && parentNow !== input.parentId) {
+        ops.push({ op: "add", path: "/relations/-", value: {
+          rel: "System.LinkTypes.Hierarchy-Reverse", url: this.apis(`wit/workItems/${input.parentId}`),
+        } });
+      }
+    }
+    if (!ops.length) throw new Error("Nothing to update. Pass at least one field to change.");
+
+    return this.changing([input.id, input.parentId, oldParent], this.patch<WorkItem>(
       this.apis(`wit/workitems/${input.id}?api-version=7.1`),
       ops,
       "application/json-patch+json",
-    );
+    ));
   }
 
   async deleteWorkItem(id: number, destroy = false): Promise<void> {
-    await this.del(
-      this.apis(`wit/workitems/${id}?destroy=${destroy}&api-version=7.1`),
-    );
-    this.cache.invalidate(`wi:${id}`);
-    this.cache.invalidate(`wi-comments:${id}`);
+    await this.changing([id], this.del(this.apis(`wit/workitems/${id}?destroy=${destroy}&api-version=7.1`)));
   }
 
   /**
@@ -843,39 +826,30 @@ export class AzureDevOpsClient {
     return ids.map((id) => byId.get(id)).filter((w): w is WorkItem => w != null);
   }
 
-  /** Build the WIQL SELECT for the list_work_items filter set. */
+  /** Build the WIQL for list_work_items. Every filter combines with every other. */
   buildListWiql(opts: {
-    assignedToMe?: boolean;
+    assignedTo?: string; // "me", an email, a display name, or "" for unassigned
+    openOnly?: boolean;
     currentSprint?: boolean;
     state?: string;
     type?: string;
+    keyword?: string;
+    parentId?: number;
   }): string {
-    const clauses: string[] = [`[System.TeamProject] = '${wiqlEsc(this.cfg.project ?? "")}'`];
-    if (opts.assignedToMe) {
-      clauses.push("[System.AssignedTo] = @me");
-      clauses.push("[System.State] <> 'Closed'");
+    const eq = (f: string, v: string) => `[${f}] = '${wiqlEsc(v)}'`;
+    const clauses = [eq("System.TeamProject", this.requireProject())];
+    if (opts.assignedTo !== undefined) {
+      clauses.push(opts.assignedTo.toLowerCase() === "me" ? "[System.AssignedTo] = @me" : eq("System.AssignedTo", opts.assignedTo));
     }
+    if (opts.openOnly) clauses.push("[System.State] NOT IN ('Closed', 'Done', 'Completed', 'Removed')");
     if (opts.currentSprint) clauses.push("[System.IterationPath] = @CurrentIteration");
-    if (opts.state) clauses.push(`[System.State] = '${wiqlEsc(opts.state)}'`);
-    if (opts.type) clauses.push(`[System.WorkItemType] = '${wiqlEsc(opts.type)}'`);
-    return `SELECT [System.Id] FROM WorkItems WHERE ${clauses.join(" AND ")} ORDER BY [System.ChangedDate] DESC`;
-  }
-
-  /** Build the WIQL SELECT for the keyword search. */
-  buildSearchWiql(opts: {
-    keyword: string;
-    type?: string;
-    state?: string;
-    assignedTo?: string;
-  }): string {
-    const kw = wiqlEsc(opts.keyword);
-    const clauses: string[] = [
-      `[System.TeamProject] = '${wiqlEsc(this.cfg.project ?? "")}'`,
-      `([System.Title] CONTAINS '${kw}' OR [System.Description] CONTAINS '${kw}')`,
-    ];
-    if (opts.type) clauses.push(`[System.WorkItemType] = '${wiqlEsc(opts.type)}'`);
-    if (opts.state) clauses.push(`[System.State] = '${wiqlEsc(opts.state)}'`);
-    if (opts.assignedTo) clauses.push(`[System.AssignedTo] = '${wiqlEsc(opts.assignedTo)}'`);
+    if (opts.state) clauses.push(eq("System.State", opts.state));
+    if (opts.type) clauses.push(eq("System.WorkItemType", opts.type));
+    if (opts.parentId) clauses.push(`[System.Parent] = ${Math.floor(opts.parentId)}`);
+    if (opts.keyword) {
+      const kw = wiqlEsc(opts.keyword);
+      clauses.push(`([System.Title] CONTAINS '${kw}' OR [System.Description] CONTAINS '${kw}')`);
+    }
     return `SELECT [System.Id] FROM WorkItems WHERE ${clauses.join(" AND ")} ORDER BY [System.ChangedDate] DESC`;
   }
 
@@ -884,9 +858,11 @@ export class AzureDevOpsClient {
    * through a result set doesn't re-hit the API on every page turn.
    */
   async queryWiqlIds(wiql: string, cap = WIQL_ID_CAP): Promise<number[]> {
-    return this.cache.getOrFetch(`wiql:${cap}:${wiql}`, TTL.WI_LIST, async () => {
+    return this.cache.getOrFetch(`wiql:${cap}:${wiql}`, TTL.LIVE, async () => {
       const r = await this.queryWiql(wiql, cap);
-      return r.workItems.map((w) => w.id);
+      // Link queries answer with pairs instead of a flat list
+      const ids = r.workItems?.map((w) => w.id) ?? r.workItemRelations?.flatMap((l) => (l.target ? [l.target.id] : [])) ?? [];
+      return [...new Set(ids)];
     });
   }
 
@@ -909,63 +885,41 @@ export class AzureDevOpsClient {
     return { items, total: ids.length, skip, capped: ids.length >= WIQL_ID_CAP };
   }
 
-  async listWorkItems(opts: {
-    assignedToMe?: boolean;
-    currentSprint?: boolean;
-    state?: string;
-    type?: string;
-    top?: number;
-    ids?: number[];
-  }): Promise<WorkItem[]> {
-    if (opts.ids) return this.listWorkItemsById(opts.ids, { fields: LIST_FIELDS });
-    const ids = await this.queryWiqlIds(this.buildListWiql(opts));
-    return this.listWorkItemsById(ids.slice(0, opts.top ?? 30), { fields: LIST_FIELDS });
+  async listWorkItems(filter: Parameters<AzureDevOpsClient["buildListWiql"]>[0], top = 30): Promise<WorkItem[]> {
+    return (await this.pagedWorkItems(this.buildListWiql(filter), { top })).items;
   }
 
   // ── Comments ───────────────────────────────────────────────────────────────
 
   async listComments(workItemId: number): Promise<WorkItemComment[]> {
-    return this.cache.getOrFetch(`wi-comments:${workItemId}`, TTL.WI, async () => {
-      const res = await this.get<{ comments: WorkItemComment[] }>(
-        this.apis(`wit/workItems/${workItemId}/comments?api-version=7.1-preview.3`),
-      );
-      return res.comments;
+    return this.cache.getOrFetch(`wi:${workItemId}:comments`, TTL.LIVE, async () => {
+      const all: WorkItemComment[] = [];
+      let next: string | undefined;
+      do {
+        const res: { comments: WorkItemComment[]; continuationToken?: string } = await this.get(
+          this.apis(`wit/workItems/${workItemId}/comments?$top=200${next ? `&continuationToken=${enc(next)}` : ""}&api-version=7.1-preview.3`),
+        );
+        all.push(...res.comments);
+        next = res.continuationToken;
+      } while (next);
+      return all;
     });
   }
 
-  async addComment(workItemId: number, text: string): Promise<WorkItemComment> {
-    const c = await this.post<WorkItemComment>(
-      this.apis(
-        `wit/workItems/${workItemId}/comments?api-version=7.1-preview.3`,
-      ),
-      { text },
-    );
-    this.cache.invalidate(`wi-comments:${workItemId}`);
-    return c;
+  private commentUrl(workItemId: number, commentId?: number) {
+    return this.apis(`wit/workItems/${workItemId}/comments${commentId ? `/${commentId}` : ""}?api-version=7.1-preview.3`);
   }
 
-  async updateComment(
-    workItemId: number,
-    commentId: number,
-    text: string,
-  ): Promise<WorkItemComment> {
-    const c = await this.patch<WorkItemComment>(
-      this.apis(
-        `wit/workItems/${workItemId}/comments/${commentId}?api-version=7.1-preview.3`,
-      ),
-      { text },
-    );
-    this.cache.invalidate(`wi-comments:${workItemId}`);
-    return c;
+  addComment(id: number, text: string): Promise<WorkItemComment> {
+    return this.changing([id], this.post<WorkItemComment>(this.commentUrl(id), { text }));
   }
 
-  async deleteComment(workItemId: number, commentId: number): Promise<void> {
-    await this.del(
-      this.apis(
-        `wit/workItems/${workItemId}/comments/${commentId}?api-version=7.1-preview.3`,
-      ),
-    );
-    this.cache.invalidate(`wi-comments:${workItemId}`);
+  updateComment(id: number, commentId: number, text: string): Promise<WorkItemComment> {
+    return this.changing([id], this.patch<WorkItemComment>(this.commentUrl(id, commentId), { text }));
+  }
+
+  async deleteComment(id: number, commentId: number): Promise<void> {
+    await this.changing([id], this.del(this.commentUrl(id, commentId)));
   }
 
   // ── History / revisions ────────────────────────────────────────────────────
@@ -981,15 +935,21 @@ export class AzureDevOpsClient {
     // The "updates" endpoint returns per-revision field diffs (old→new),
     // which is what a change history should show — far smaller than full
     // "revisions" snapshots.
-    const res = await this.get<{
-      value: Array<{
-        rev: number;
-        revisedDate: string;
-        revisedBy?: { displayName: string };
-        fields?: Record<string, { oldValue?: unknown; newValue?: unknown }>;
-      }>;
-    }>(this.apis(`wit/workitems/${id}/updates?api-version=7.1`));
-    return res.value.map((u) => ({
+    type Update = {
+      rev: number;
+      revisedDate: string;
+      revisedBy?: { displayName: string };
+      fields?: Record<string, { oldValue?: unknown; newValue?: unknown }>;
+    };
+    const updates: Update[] = [];
+    for (;;) { // oldest first, 200 at a time
+      const { value } = await this.get<{ value: Update[] }>(
+        this.apis(`wit/workitems/${id}/updates?$top=200&$skip=${updates.length}&api-version=7.1`),
+      );
+      updates.push(...value);
+      if (value.length < 200) break;
+    }
+    return updates.map((u) => ({
       rev: u.rev,
       revisedDate: u.revisedDate,
       revisedBy: u.revisedBy,
@@ -1016,11 +976,11 @@ export class AzureDevOpsClient {
         },
       },
     ];
-    return this.patch<WorkItem>(
+    return this.changing([sourceId, targetId], this.patch<WorkItem>(
       this.apis(`wit/workitems/${sourceId}?api-version=7.1`),
       ops,
       "application/json-patch+json",
-    );
+    ));
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
@@ -1031,73 +991,8 @@ export class AzureDevOpsClient {
     return this.post<QueryResult>(
       this.apis(`wit/wiql?$top=${top}&api-version=7.1`),
       { query: wiql },
+      true,
     );
-  }
-
-  async queryMyWorkItems(): Promise<WorkItem[]> {
-    const r = await this.queryWiql(
-      `SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = '${this.cfg.project}' AND [System.AssignedTo] = @me AND [System.State] <> 'Closed' ORDER BY [System.ChangedDate] DESC`,
-    );
-    return this.listWorkItemsById(r.workItems.map((w) => w.id));
-  }
-
-  async queryByState(state: string, type?: string): Promise<WorkItem[]> {
-    const typeFilter = type ? ` AND [System.WorkItemType] = '${type}'` : "";
-    const r = await this.queryWiql(
-      `SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = '${this.cfg.project}' AND [System.State] = '${state}'${typeFilter} ORDER BY [System.ChangedDate] DESC`,
-    );
-    return this.listWorkItemsById(r.workItems.map((w) => w.id));
-  }
-
-  async queryCurrentSprint(): Promise<WorkItem[]> {
-    const r = await this.queryWiql(
-      `SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = '${this.cfg.project}' AND [System.IterationPath] = @CurrentIteration ORDER BY [System.WorkItemType] ASC`,
-    );
-    return this.listWorkItemsById(r.workItems.map((w) => w.id));
-  }
-
-  async searchWorkItems(opts: {
-    keyword: string;
-    type?: string;
-    state?: string;
-    assignedTo?: string;
-    top?: number;
-  }): Promise<WorkItem[]> {
-    const ids = await this.queryWiqlIds(this.buildSearchWiql(opts));
-    return this.listWorkItemsById(ids.slice(0, opts.top ?? 50), { fields: LIST_FIELDS });
-  }
-
-  async listRecentWorkItems(type?: string, top = 30): Promise<WorkItem[]> {
-    const typeFilter = type ? ` AND [System.WorkItemType] = '${type}'` : "";
-    const r = await this.queryWiql(
-      `SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = '${this.cfg.project}'${typeFilter} ORDER BY [System.ChangedDate] DESC`,
-      top,
-    );
-    return this.listWorkItemsById(r.workItems.map((w) => w.id));
-  }
-
-  async getWorkItemChildren(parentId: number): Promise<WorkItem[]> {
-    const wi = await this.getWorkItem(parentId);
-    const ids = (wi.relations ?? [])
-      .filter((r) => r.rel === "System.LinkTypes.Hierarchy-Forward")
-      .map((r) => Number(r.url.split("/").pop()))
-      .filter(Boolean);
-    return this.listWorkItemsById(ids);
-  }
-
-  async listWorkItemAttachments(id: number): Promise<WorkItemAttachment[]> {
-    const wi = await this.getWorkItem(id);
-    return (wi.relations ?? [])
-      .filter((r) => r.rel === "AttachedFile")
-      .map((r) => {
-        const attrs = r.attributes as { name?: string; comment?: string };
-        const guessed = decodeURIComponent(r.url.split("/").pop() ?? "");
-        return {
-          name: (attrs.name ?? guessed) || "attachment",
-          url: r.url,
-          comment: attrs.comment,
-        };
-      });
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
