@@ -433,3 +433,147 @@ export async function teamsStatus(graph: GraphClient): Promise<string> {
     return `Teams: FAILED. ${e instanceof Error ? e.message : e}`;
   }
 }
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Handler
+// ═════════════════════════════════════════════════════════════════════════════
+
+export async function handleTeamsTool(graph: GraphClient, name: string, args: Args): Promise<CallToolResult> {
+  try {
+    if (!graph.session.teamsEnabled) return { ...ok(await teamsStatus(graph)), isError: true };
+    if (graph.session.readOnly && WRITE_NAMES.has(name)) {
+      throw new Error(`${name} is off: signed in with --read-only`);
+    }
+
+    args = expandLink(args);
+    switch (name) {
+      // ── Discovery ──────────────────────────────────────────────────────────
+      case "teams_list_chats": {
+        const q = opt<string>(args, "query")?.toLowerCase();
+        const { items, more } = await graph.listChats(clamp(opt(args, "top"), 15, 50), (c) =>
+          !q || [c.topic, ...(c.members ?? []).flatMap((m) => [m.displayName, m.email])]
+            .some((s) => s?.toLowerCase().includes(q)));
+        if (!items.length) return ok(q ? `No chats match "${q}".` : "No chats.");
+        return ok(items.map(fmtChat).join("\n\n") + (more ? "\n\nMore chats exist. Narrow with query or raise top." : ""));
+      }
+
+      case "teams_list_teams": {
+        const teams = await graph.listTeams();
+        return ok(teams.map((t) =>
+          `${t.displayName}${t.isArchived ? " (archived)" : ""}${t.description ? ` · ${t.description}` : ""}\n  teamId: ${t.id}`,
+        ).join("\n") || "No teams.");
+      }
+
+      case "teams_list_channels": {
+        const channels = await graph.listChannels(need(args, "teamId"));
+        return ok(channels.map((c) =>
+          `${c.displayName}${c.membershipType && c.membershipType !== "standard" ? ` (${c.membershipType})` : ""}${c.description ? ` · ${c.description}` : ""}\n  channelId: ${c.id}`,
+        ).join("\n") || "No channels.");
+      }
+
+      case "teams_list_members": {
+        const chatId = opt<string>(args, "chatId");
+        const members = await graph.listMembers(chatId ? { chatId } : { teamId: need(args, "teamId") });
+        return ok(members.map(member).join("\n") || "No members.");
+      }
+
+      case "teams_search_users": {
+        const query = need(args, "query");
+        const users = await graph.searchUsers(query, clamp(opt(args, "top"), 10, 50));
+        return ok(users.map(person).join("\n") || `No one's name or email starts with "${query}".`);
+      }
+
+      case "teams_get_user": {
+        const user = opt<string>(args, "user");
+        return ok(person(user ? await graph.findPerson(user) : await graph.getMe()));
+      }
+
+      // ── Reading ────────────────────────────────────────────────────────────
+      case "teams_get_messages": {
+        if (opt(args, "to")) throw new Error("This link names a person, not a chat. Find the chat with teams_list_chats");
+        const where = conversation(args);
+        const isChat = "chatId" in where;
+        const sender = opt<string>(args, "fromUser");
+        const linked = opt<string>(args, "messageId");
+        const thread = isChat ? parent(args, where) : opt<string>(args, "parentId") ?? linked;
+        // Chat message IDs are their time in ms, so this puts the linked message first
+        const until = date(args, "until") ?? (isChat && linked ? new Date(Number(linked) + 1) : undefined);
+        const [{ items, more }, post] = await Promise.all([
+          graph.listMessages(where, {
+            limit: clamp(opt(args, "top"), 20, 200),
+            since: date(args, "since"),
+            until,
+            fromUserId: sender ? (await graph.findPerson(sender)).id : undefined,
+            parentId: thread,
+          }),
+          // Replies make little sense without the post they answer
+          thread && !opt(args, "until") ? graph.getMessage(where, thread).catch(() => undefined) : undefined,
+        ]);
+        const oldest = items.at(-1)?.createdDateTime;
+        const hint = !more ? "" : oldest
+          ? `\n\nOlder messages exist. Call again with until: ${oldest}`
+          : "\n\nStopped before reaching the end. Narrow with until.";
+        const body = items.map((m) => fmtMessage(m, args["raw"] === true)).join("\n\n") || (thread ? "No replies." : "No messages match.");
+        return ok(`${post ? `Post:\n${fmtMessage(post, args["raw"] === true)}\n\nReplies, newest first:\n` : ""}${body}${hint}`);
+      }
+
+      case "teams_search_messages":
+      case "teams_my_mentions": {
+        const mentions = name === "teams_my_mentions";
+        const size = clamp(opt(args, "top"), mentions ? 25 : 15, 100);
+        const skip = Math.max(0, opt<number>(args, "skip") ?? 0);
+        const cutoff = Date.now() - clamp(opt(args, "hours"), 24, 168) * 3_600_000;
+        const query = mentions
+          ? `IsMentioned:true sent>=${new Date(cutoff).toISOString().slice(0, 10)}`
+          : need(args, "query");
+        const res = await graph.search(query, skip, size, !mentions && args["ranked"] !== false);
+        // KQL only takes whole days, so trim mentions to the hours asked for
+        const hits = mentions
+          ? res.hits.filter((h) => !h.resource.createdDateTime || Date.parse(h.resource.createdDateTime) >= cutoff)
+          : res.hits;
+        if (!hits.length) return ok(mentions ? "No recent mentions." : "No messages match.");
+        const lines = hits.map(({ summary, resource: r }) => {
+          const ch = r.channelIdentity;
+          const place = ch?.channelId ? `teamId: ${ch.teamId} · channelId: ${ch.channelId}` : `chatId: ${r.chatId ?? "?"}`;
+          const m = r.body?.content ? r : { ...r, body: { content: summary ?? "" } };
+          return `${fmtMessage(m, args["raw"] === true)}\n  ${place}${r.webLink ? `\n  ${r.webLink}` : ""}`;
+        });
+        const more = !res.more ? "" : mentions
+          ? "\n\nMore mentions exist. Raise top."
+          : `\n\nMore results. Call again with skip: ${skip + res.hits.length}`;
+        return ok(lines.join("\n\n") + more);
+      }
+
+      case "teams_download_images": {
+        const where = conversation(args);
+        const id = need(args, "messageId");
+        const under = parent(args, where);
+        const one = opt<string>(args, "contentId");
+        const ids = one ? [one] : hostedContentIds((await graph.getMessage(where, id, under)).body?.content ?? "");
+        if (!ids.length) return ok("No pasted images in this message. Shared files are listed as attachments with a link.");
+
+        const savePath = opt<string>(args, "savePath");
+        const content: CallToolResult["content"] = [];
+        const images = await Promise.all(ids.map((contentId) => graph.downloadHosted(where, id, contentId, under)));
+        for (const [i, contentId] of ids.entries()) {
+          const bytes = images[i]!;
+          const { type, ext } = sniff(bytes);
+          if (savePath) {
+            const given = extname(savePath);
+            const stem = given ? savePath.slice(0, -given.length) : savePath;
+            const path = resolve(`${stem}${ids.length > 1 ? `-${i + 1}` : ""}${given || ext}`);
+            await writeFile(path, bytes, { flag: "wx" }); // never overwrite
+            content.push({ type: "text", text: `Saved ${path} (${type}, ${bytes.length} bytes)` });
+          } else if (type.startsWith("image/")) {
+            content.push({ type: "image", data: bytes.toString("base64"), mimeType: type });
+          } else {
+            content.push({ type: "text", text: `${contentId} is ${type}, not an image. Pass savePath to keep it.` });
+          }
+        }
+        return { content };
+      }
+    }
+  } catch (e) {
+    return fail(e, graph.session);
+  }
+}
