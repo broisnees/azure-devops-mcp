@@ -261,17 +261,156 @@ const LINKS: Record<string, string> = {
   predecessor: "System.LinkTypes.Dependency-Reverse",
 };
 
-const THREAD_STATUSES = ["active", "fixed", "wontFix", "closed", "byDesign", "pending"];
-const MERGE_STRATEGIES = ["squash", "noFastForward", "rebase", "rebaseMerge"];
-const BUILD_STATUSES = ["all", "inProgress", "completed", "notStarted"];
-const BUILD_RESULTS = ["succeeded", "failed", "canceled", "partiallySucceeded"];
-const RELEASE_STATUSES = ["draft", "active", "abandoned"];
-const LINK_TYPES = [
-  "System.LinkTypes.Hierarchy-Forward",   // parent → child
-  "System.LinkTypes.Hierarchy-Reverse",   // child → parent
-  "System.LinkTypes.Related",             // related
-  "System.LinkTypes.Dependency-Forward",  // successor
-  "System.LinkTypes.Dependency-Reverse",  // predecessor
+const S = { type: "string" } as const;
+const N = { type: "number" } as const;
+const B = { type: "boolean" } as const;
+const text = (description: string) => ({ type: "string", description }) as const;
+const number = (description: string) => ({ type: "number", description }) as const;
+const flag = (description: string) => ({ type: "boolean", description }) as const;
+const oneOf = (values: string[], description?: string) => ({ type: "string", enum: values, ...(description ? { description } : {}) });
+const list = (type: "string" | "number", description?: string) => ({ type: "array", items: { type }, ...(description ? { description } : {}) });
+
+const page = { top: number("Page size, default 15, max 50"), skip: number("Results to skip") };
+const repo = text("Repo name. Optional if the project has one");
+const ref = text("Branch or full commit SHA. Default branch if omitted");
+const team = text("Default: the project's default team");
+const pr = number("Pull request ID");
+
+const workItemFields = {
+  title: S,
+  description: text("Markdown or HTML"),
+  acceptanceCriteria: text("Markdown or HTML"),
+  reproSteps: text("Bugs. Markdown or HTML"),
+  state: S,
+  assignedTo: text('Email, display name, or "me". Empty to unassign'),
+  priority: number("1 (highest) to 4"),
+  storyPoints: N,
+  originalEstimate: number("Hours"),
+  remainingWork: number("Hours"),
+  iterationPath: text("Sprint, exactly as list_paths shows it"),
+  areaPath: text("Exactly as list_paths shows it"),
+  tags: text("Semicolon-separated. Replaces existing tags"),
+  fields: { type: "object", description: 'Any other field by reference name, e.g. {"Custom.Team": "Core"}' },
+};
+
+function tool(name: string, description: string, properties: Record<string, object>, required: string[] = []): Tool {
+  return { name, description, inputSchema: { type: "object", properties, ...(required.length ? { required } : {}) } };
+}
+
+export const TOOLS: Tool[] = [
+  tool("auth_status", "Who is signed in, the active project, and what the account can reach in Azure DevOps and Teams.", {}),
+  tool("switch_project", "Change the active Azure DevOps project. Without a name, list them all.", { project: S }),
+
+  // ── Work items ─────────────────────────────────────────────────────────────
+  tool("list_work_items", "Find work items, newest change first. All filters combine.", {
+    mine: flag("Assigned to me and not finished"),
+    assignedTo: text('Email, display name, or "me". Empty for unassigned'),
+    open: flag("Leave out Closed, Done, Completed and Removed"),
+    sprint: flag("Current sprint only"),
+    state: S,
+    type: text("Bug, Task, User Story, ..."),
+    keyword: text("Text in title or description"),
+    parentId: number("Children of this work item"),
+    ...page,
+  }),
+  tool("query_wiql", "Find work items with a raw WIQL query, for what list_work_items can't express.", { wiql: S, ...page }, ["wiql"]),
+  tool("get_work_item", "Everything on one work item: all fields, comments with IDs, parent, children, links, PRs.", {
+    id: N,
+    history: flag("Add who changed what, and when"),
+    images: flag("Add inline images. Slow"),
+  }, ["id"]),
+  tool("create_work_item", "Create a work item.", {
+    type: text("Task, Bug, User Story, Feature, Epic, ..."), ...workItemFields, parentId: N,
+  }, ["type", "title"]),
+  tool("update_work_item", "Change a work item. Pass only what changes.", {
+    id: N, ...workItemFields, parentId: number("New parent. 0 removes it"), comment: text("Add a comment too. Markdown or HTML"),
+  }, ["id"]),
+  tool("add_comment", "Comment on a work item, or edit a comment by passing commentId.", {
+    id: number("Work item ID"), text: text("Markdown or HTML"), commentId: number("Edit this comment instead"),
+  }, ["id", "text"]),
+  tool("delete_comment", "Delete a work item comment.", { id: number("Work item ID"), commentId: N }, ["id", "commentId"]),
+  tool("delete_work_item", "Move a work item to the Recycle Bin.", { id: N, destroy: flag("Delete for good. Can't be undone") }, ["id"]),
+  tool("link_work_items", "Link two work items. The target becomes the source's parent, child, etc.", {
+    sourceId: N, targetId: N, linkType: oneOf(Object.keys(LINKS)), comment: S,
+  }, ["sourceId", "targetId", "linkType"]),
+
+  // ── Planning ───────────────────────────────────────────────────────────────
+  tool("get_sprint", "Current sprint dates and team capacity, or every sprint with all: true.", { team, all: B }),
+  tool("get_backlog", "Product backlog in priority order.", { team, level: text("e.g. Microsoft.EpicCategory. Default: stories"), ...page }),
+  tool("get_board", "Kanban columns, WIP limits, and the states they map to.", { team, board: text("Default: the first") }),
+  tool("list_team_members", "People in an Azure DevOps team, with emails.", { team }),
+  tool("list_paths", "Sprint (iteration) and area paths, in the form create and update take.", { kind: oneOf(["iteration", "area"], "Default: both") }),
+
+  // ── Code ───────────────────────────────────────────────────────────────────
+  tool("list_repos", "Git repos in the project.", {}),
+  tool("list_branches", "Branches, most recently committed first, with commits ahead of and behind the default.", {
+    repo, query: text("Only names containing this"), ...page,
+  }),
+  tool("list_commits", "Recent commits.", { repo, branch: ref, ...page }),
+  tool("get_file", "Read a file from a repo, or list a folder.", {
+    repo, path: text("Default: the repo root"), branch: ref,
+    startLine: number("Default 1"), lines: number("Default 500, max 2000"),
+    recursive: flag("Folders: include everything below"),
+  }),
+
+  // ── Pull requests ──────────────────────────────────────────────────────────
+  tool("list_pull_requests", "Pull requests across the project, or in one repo.", {
+    repo: text("Default: every repo"),
+    status: oneOf(["active", "completed", "abandoned", "all"], "Default active"),
+    createdBy: text('Email, or "me"'),
+    reviewer: text('Email, or "me"'),
+    targetBranch: S,
+    ...page,
+  }),
+  tool("get_pull_request", "One PR: description, votes, merge status, changed files, linked work items, and comment threads with IDs.", {
+    id: pr, resolved: flag("Include resolved threads"),
+  }, ["id"]),
+  tool("get_pr_diff", "Code changes in a PR as a unified diff.", {
+    id: pr, path: text("Only files whose path contains this"),
+  }, ["id"]),
+  tool("create_pr", "Open a pull request.", {
+    repo, title: S, sourceBranch: S, targetBranch: text("Default: the repo's default branch"),
+    description: text("Markdown"), isDraft: B,
+    reviewers: list("string", "Emails"), workItemIds: list("number"),
+    autoComplete: flag("Squash-merge once policies pass"),
+  }, ["title", "sourceBranch"]),
+  tool("add_pr_comment", "Comment on a PR, reply in a thread, or set a thread's status.", {
+    id: pr, text: text("Markdown. Optional when only setting status"),
+    threadId: number("Reply in this thread"),
+    filePath: text("New comment on this file"), line: number("Line in the new version"),
+    status: oneOf(["active", "fixed", "wontFix", "closed", "byDesign", "pending"], "fixed resolves the thread"),
+  }, ["id"]),
+  tool("vote_pr", "Vote on a PR as me.", { id: pr, vote: oneOf(Object.keys(PR_VOTES)) }, ["id", "vote"]),
+  tool("update_pr", "Edit a PR, change reviewers, or complete (merge), auto-complete, abandon or reactivate it.", {
+    id: pr, title: S, description: S, isDraft: flag("false publishes a draft"),
+    addReviewers: list("string", "Emails"), removeReviewers: list("string", "Emails"), requiredReviewers: flag("Make the added ones required"),
+    action: oneOf(["complete", "auto_complete", "cancel_auto_complete", "abandon", "reactivate"], "complete merges now"),
+    mergeStrategy: oneOf(["squash", "noFastForward", "rebase", "rebaseMerge"], "Default squash"),
+    deleteSourceBranch: flag("On merge. Default true"), mergeMessage: S,
+  }, ["id"]),
+
+  // ── Pipelines ──────────────────────────────────────────────────────────────
+  tool("list_pipelines", "CI/CD pipelines.", {}),
+  tool("list_builds", "Recent builds.", {
+    pipeline: text("Name or ID"), branch: S,
+    status: oneOf(["all", "inProgress", "completed", "notStarted"]),
+    result: oneOf(["succeeded", "failed", "canceled", "partiallySucceeded"]),
+    top: number("Default 10, max 50"),
+  }),
+  tool("get_build", "Why a build failed: its steps, errors, and the logs of failed steps. Without an ID, the latest failed build.", {
+    id: number("Build ID"), pipeline: text("Without id: latest failure of this pipeline"),
+    step: text("Log of this step instead, by name"),
+    logId: number("Log with this ID instead"),
+    tail: number("Last lines per log, default 200. 0 for all"),
+  }),
+  tool("run_pipeline", "Start a pipeline.", {
+    pipeline: text("Name or ID"), branch: S, variables: { type: "object", additionalProperties: S },
+  }, ["pipeline"]),
+  tool("cancel_build", "Stop a running build.", { id: number("Build ID") }, ["id"]),
+  tool("list_releases", "Classic releases and where they are deployed.", {
+    definitionId: N, status: oneOf(["draft", "active", "abandoned"]), top: number("Default 10, max 50"),
+  }),
+  tool("create_release", "Create and start a classic release.", { definitionId: N, description: S }, ["definitionId"]),
 ];
 
 export const TOOLS: Tool[] = [
