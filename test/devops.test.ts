@@ -269,8 +269,10 @@ test("browser sign-in: the launcher gets a link without &, Microsoft gets the sc
   expect(target.searchParams.get("scope")).toBe("499b84ac-1321-427f-aa17-267ca6975798/.default offline_access");
 
   expect((await realFetch(`${local}/?code=evil&state=wrong`)).status).toBe(400);
-  expect((await realFetch(`${local}/?code=the-code&state=${target.searchParams.get("state")}`)).status).toBe(200);
+  const callback = `${local}/?code=the-code&state=${target.searchParams.get("state")}`;
+  expect((await realFetch(callback)).status).toBe(200);
   await done;
+  expect((await realFetch(callback)).status).toBe(200); // the browser loads it again
   expect(redirectUri).toBe(local);
   const saved = JSON.parse(await readFile(join(home, ".azure-mcp-auth.json"), "utf8"));
   expect(saved).toMatchObject({ org: "contoso", displayName: "Sita", refreshToken: "r", teamsScopes: ["Chat.ReadWrite"] });

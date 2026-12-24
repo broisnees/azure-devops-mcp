@@ -713,7 +713,10 @@ function waitForAuthCode(port: number, expectedState: string, authUrl: string, i
       clearTimeout(hintTimer);
       clearTimeout(hardTimeout);
       rl?.close();
-      srv.close();
+      // Browsers can load the redirect twice. Answer the repeat too, or a sign-in that
+      // worked ends on "This site can't be reached".
+      srv.unref();
+      setTimeout(() => srv.close(), 60_000).unref();
       finish();
     };
     const done = (code: string) => settle(() => resolve(code));
