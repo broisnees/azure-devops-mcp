@@ -13,7 +13,7 @@
 
 ---
 
-**Contents:** [Quick start](#quick-start) · [Example prompts](#what-to-ask-your-ai-agent) · [Sign in](#sign-in-to-azure-devops-and-teams) · [Editor setup](#set-up-claude-code-cursor-vs-code-codex-and-more) · [Tools](#tools-35-for-azure-devops-17-for-microsoft-teams) · [FAQ](#faq) · [Changelog](https://github.com/broisnees/azure-mcp/blob/master/CHANGELOG.md)
+**Contents:** [Quick start](#quick-start) · [Example prompts](#what-to-ask-your-ai-agent) · [Sign in](#sign-in-to-azure-devops-and-teams) · [Editor setup](#set-up-claude-code-cursor-vs-code-codex-and-more) · [Tools](#tools-35-for-azure-devops-17-for-microsoft-teams) · [Troubleshooting](#troubleshooting) · [FAQ](#faq) · [Changelog](https://github.com/broisnees/azure-mcp/blob/master/CHANGELOG.md)
 
 ---
 
@@ -326,16 +326,40 @@ https://login.microsoftonline.com/{tenant-id}/adminconsent
 
 ---
 
+## Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| The `azure` server does not show up in the editor | Restart the editor after `install`, and check that `node --version` is 18 or newer |
+| Credentials are expired or rejected (401) | Ask the agent to call `sign_in`, or run `npx azure-board-mcp authenticate`. `npx azure-board-mcp check` tests what is stored |
+| No permission (403) | The account cannot reach that project or resource. `auth_status` shows what it can reach. For a PAT, check its scopes |
+| Teams tools are missing | They need the browser sign-in. A PAT or `--no-teams` leaves them out, and so does an admin who has not approved the Teams permissions |
+| "Need admin approval" during sign-in | An admin can [approve the app for the organization](#using-your-own-azure-ad-app), or sign in with `--no-teams` or a PAT |
+| No browser on the machine | `npx azure-board-mcp authenticate --device-code` |
+| `AADSTS900144` or `spawn xdg-open ENOENT` | Bugs in 1.7.0, fixed in 2.0. Run `npx azure-board-mcp@latest authenticate` |
+| The wrong project is used | Ask the agent to switch projects. It calls `switch_project` |
+
+---
+
 ## FAQ
 
 ### What is an Azure DevOps MCP server?
 A small program that gives an AI agent tools for Azure DevOps through the [Model Context Protocol](https://modelcontextprotocol.io). The agent can then read a work item, a pull request, or a build log itself instead of having it pasted in.
+
+### How is this different from Microsoft's Azure DevOps MCP server?
+Microsoft has [its own server](https://github.com/microsoft/azure-devops-mcp), hosted or local, and it covers areas this one does not, such as wikis, test plans, and Advanced Security. This one adds Microsoft Teams on the same sign-in, so an agent can go from a failed build or a work item to the Teams thread about it. If wikis or test plans matter more than Teams, use Microsoft's.
 
 ### How do I connect Claude Code to Azure DevOps?
 Run `npx azure-board-mcp install`, restart Claude Code, and ask it to sign in. Cursor, VS Code, and Claude Desktop work the same way.
 
 ### How do I use Azure DevOps with GitHub Copilot in VS Code?
 Install the server with the VS Code button at the top or `npx azure-board-mcp install`, open Copilot Chat in agent mode, and ask about your work items or pull requests.
+
+### Can an AI agent review Azure DevOps pull requests?
+Yes. `get_pull_request` gives it the description, linked work items, and open threads, `get_pr_diff` the code changes, and `add_pr_comment` lets it comment on a line. It can vote too.
+
+### Can it find out why an Azure Pipelines build failed?
+Yes. `get_build` without an ID takes the latest failure and returns the failed steps with the end of their logs.
 
 ### Can an AI agent send Microsoft Teams messages with this?
 Yes, as you, through your own sign-in. It can message a person, post in a channel, or reply in a thread from a Teams link. Sign in with `--read-only` to hide every Teams tool that sends, edits, or deletes.
@@ -355,13 +379,10 @@ In `~/.azure-mcp-auth.json` on your machine, readable only by your user on Linux
 ### Does it support Azure DevOps Server (on-premises)?
 No. It works with Azure DevOps Services at `dev.azure.com`.
 
-### `AADSTS900144` or `spawn xdg-open ENOENT` when signing in?
-Both were bugs in 1.7.0 and are fixed in 2.0. Update with `npx azure-board-mcp@latest authenticate`.
-
 ---
 
 ## License
 
-MIT. Teams support is adapted from [floriscornel/teams-mcp](https://github.com/floriscornel/teams-mcp) (MIT). Its license is in `THIRD_PARTY_NOTICES.md`, included in this package.
+[MIT](https://github.com/broisnees/azure-mcp/blob/master/LICENSE). Teams support is adapted from [floriscornel/teams-mcp](https://github.com/floriscornel/teams-mcp) (MIT). Its license is in `THIRD_PARTY_NOTICES.md`, included in this package.
 
 This is an independent project, not affiliated with or endorsed by Microsoft. Azure DevOps and Microsoft Teams are trademarks of Microsoft.

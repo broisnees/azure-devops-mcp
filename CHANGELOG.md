@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Registry name and links moved to the `broisnees` GitHub account.
+- README: troubleshooting table, how this compares to Microsoft's server, answers on pull request reviews and failed builds.
+
 ## 2.0.1
 
 - README: one-click install for VS Code and Cursor, setup for Codex, Windsurf, and Gemini CLI, more answers in the FAQ.
